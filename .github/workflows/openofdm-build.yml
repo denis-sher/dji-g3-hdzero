@@ -1,0 +1,75 @@
+
+name: Build OpenOFDM for DJI Goggles 3
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout OpenOFDM
+        uses: actions/checkout@v7
+        with:
+          path: mod
+          persist-credentials: false
+
+      - name: Checkout Tinkerglass SDK
+        uses: actions/checkout@v7
+        with:
+          repository: tinkerglass-org/tinkerglass
+          ref: df71b662240c412e4575dbfaecc54d0429f8964c
+          path: platform
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 12.23.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: platform/pnpm-lock.yaml
+
+      - name: Install Android NDK r27c
+        shell: bash
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Install Tinkerglass dependencies
+        working-directory: platform
+        run: pnpm install --frozen-lockfile
+
+      - name: Check OpenOFDM manifest
+        working-directory: mod
+        run: |
+          node -e 'const m=require("./mod.json"); if(m.schema!==3 || m.id!=="open_ofdm") throw Error("Unexpected mod manifest"); console.log(m.id, m.version, m.sdk, m.platforms);'
+
+      - name: Compile and package OpenOFDM
+        working-directory: platform
+        run: ./tg dev pack --dir=../mod
+
+      - name: Verify package
+        working-directory: platform
+        run: |
+          test -s out/tinkerglass-mod.zip
+          unzip -t out/tinkerglass-mod.zip
+          unzip -l out/tinkerglass-mod.zip
+          sha256sum out/tinkerglass-mod.zip
+
+      - name: Upload ready-to-install ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          path: platform/out/tinkerglass-mod.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
