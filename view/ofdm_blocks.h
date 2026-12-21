@@ -10,6 +10,16 @@
 
 void ofdm_blocks_init(void);
 
+/* How many luma blocks of a row were coded as no encoder does: sizes are as small as their values allow, so a group in
+ * which every value's top bit is 0 has a wrong bit somewhere. About one in five blocks that are visibly broken gives itself
+ * away like that, whatever the receiver; of a clean picture up to 0.3 % do, by what it shows. */
+unsigned ofdm_row_odd(const ofdm_mode_t *mode, const uint8_t *row_cells, size_t n_cells);
+int ofdm_luma_odd(const ofdm_mode_t *mode, const uint8_t *block);      /* one luma block's cells: 1 if it is such a one */
+/* The harm in levels to be expected from the doubted sign bits of a luma or a chroma block: graded 0: OFDM_DOUBT_SIGN,
+ * 1: OFDM_GRADE_* (ofdm_mode.h). Header and mean are in the sign bits. Only on arm64; elsewhere 0. Reads 8 cells at least. */
+float ofdm_luma_harm(const uint8_t *block, int graded);
+float ofdm_chroma_harm(const uint8_t *block, int graded);
+
 /* Decode a single macroblock row (8 lines) into an NV12 buffer (row_cells starts at row * row_cells_stride). */
 void ofdm_decode_row_nv12(const ofdm_mode_t *mode, const uint8_t *row_cells, size_t n_cells,
                          int row, uint8_t *y_dst, uint8_t *uv_dst, int stride);
@@ -25,7 +35,21 @@ typedef struct {
     uint8_t *shown, *came;       /* a unit's cells each: as last shown; a kept colour block as it last came */
     float    limit, colour;      /* levels of damage expected: of a luma block with its unit's colour; of a colour block */
     int      units, ucells;      /* of the pictures it remembers */
+    int      soft;               /* 1: ofdm_decode_row_nv12_hide softens badly received blocks and shows nothing old */
+    int32_t *mean;               /* soft: 4 a unit: the means its two luma blocks, Cb, Cr were last shown with */
+    int      graded;             /* with soft: the cells carry grades (ofdm_mode.h OFDM_GRADE_*): blocks are mended where they can be */
+    int      hurry;              /* graded, atomic: the picture is behind, so no time is spent on mending */
+    uint8_t *line;               /* graded: 16 a unit: the lowest line of its luma as shown */
+    uint32_t *drawn;             /* graded, atomic: of each row, the picture << 8 | the units of it that are in mean and line */
+    uint32_t pic;
 } ofdm_hide_t;
+/* soft: a block whose doubted sign bits put its header or its mean in question is drawn from what is least likely wrong:
+ * the median of its own mean and those of the blocks above and left of it, and half of its first three ripples; its
+ * colour likewise, flat. All of it from the picture being received: nothing on the screen is ever older than that.
+ * Doubted level bits are not looked at (ofdm_frontend_set_doubt 2).
+ * graded (ofdm_frontend_set_doubt 3): first read again with its least sure sign bits turned, and drawn from the reading that
+ * fits the blocks above and left of it best, or from that and the softened one mixed. Still only from the picture being
+ * received: the same cells come out the same whatever was shown before. */
 int  ofdm_hide_init(ofdm_hide_t *h);                            /* < 0: no memory (then pass NULL below) */
 void ofdm_hide_free(ofdm_hide_t *h);
 void ofdm_hide_mode(ofdm_hide_t *h, const ofdm_mode_t *mode);   /* before each picture, by one thread */

@@ -10,3 +10,7 @@ __pycache__/
 *.o
 *.so
 *.zip
+s2_stop_test.bin
+s2_stop_test.d/
+tools/cells
+tools/cells.exe
