@@ -22,9 +22,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import struct
 import subprocess
@@ -38,7 +40,7 @@ TARGETS = {
         "src": REPO / "hook" / "ap_ofdm.c",
         "ld": REPO / "hook" / "ap_ofdm.ld",
         "out": REPO / "assets" / "ap_ofdm.bin",
-        "max_bytes": 163840,
+        "max_bytes": 196608,
         "expect_sp": 0x2006E500,
         "vtor_base": 0x00000400,
     },
@@ -46,9 +48,19 @@ TARGETS = {
         "src": REPO / "hook" / "cp_ofdm.c",
         "ld": REPO / "hook" / "cp_ofdm.ld",
         "out": REPO / "assets" / "cp_ofdm.bin",
-        "max_bytes": 65536,
+        "max_bytes": 98304,
         "expect_sp": 0x2006DE50,
         "vtor_base": 0x00000000,
+    },
+    # "DSP 4 antennas" without a setting (../assets/ap_ofdm4.bin, with cp_ofdm.bin): the weights never follow. Not part of "all".
+    "ap-plain": {
+        "src": REPO / "hook" / "ap_ofdm.c",
+        "ld": REPO / "hook" / "ap_ofdm.ld",
+        "out": REPO / "follow" / "ap_ofdm_plain.bin",
+        "defs": ["-DS2_AP_NO_FOLLOW=1"],
+        "max_bytes": 196608,
+        "expect_sp": 0x2006E500,
+        "vtor_base": 0x00000400,
     },
     # "Correct after combining": ap_ofdm.c with s2_ofdm_refine.h; runs with either CP image of follow/. Not part of "all".
     "ap-refine": {
@@ -56,17 +68,36 @@ TARGETS = {
         "ld": REPO / "hook" / "ap_ofdm.ld",
         "out": REPO / "follow" / "ap_ofdm_refine.bin",
         "defs": ["-DS2_AP_REFINE=1"],
-        "max_bytes": 163840,
+        "max_bytes": 196608,
         "expect_sp": 0x2006E500,
         "vtor_base": 0x00000400,
     },
     # "Faster weights that follow": cp_ofdm.c with s2_cp_follow2.h; runs with the AP image of follow/. Not part of "all".
+    # The slicer's doubts (dsp_rpc4d.bin, setting broken = "Hide (cells)"): chunks of 32 x (480 + 112) B. Not part of "all".
+    "ap-doubt": {
+        "src": REPO / "hook" / "ap_ofdm.c",
+        "ld": REPO / "hook" / "ap_ofdm.ld",
+        "out": REPO / "follow" / "ap_ofdm_doubt.bin",
+        "defs": ["-DS2_AP_DOUBT=1"],
+        "max_bytes": 196608,
+        "expect_sp": 0x2006E500,
+        "vtor_base": 0x00000400,
+    },
+    "ap-steady-doubt": {
+        "src": REPO / "hook" / "ap_ofdm.c",
+        "ld": REPO / "hook" / "ap_ofdm.ld",
+        "out": REPO / "follow" / "ap_ofdm_steady_doubt.bin",
+        "defs": ["-DS2_DEM_DELAY=3", "-DS2_AP_DOUBT=1"],
+        "max_bytes": 196608,
+        "expect_sp": 0x2006E500,
+        "vtor_base": 0x00000400,
+    },
     "cp-fast": {
         "src": REPO / "hook" / "cp_ofdm.c",
         "ld": REPO / "hook" / "cp_ofdm.ld",
         "out": REPO / "follow" / "cp_ofdm_fast.bin",
         "defs": ["-DS2_CP_FOLLOW_FAST=1"],
-        "max_bytes": 65536,
+        "max_bytes": 98304,
         "expect_sp": 0x2006DE50,
         "vtor_base": 0x00000000,
     },
@@ -76,7 +107,7 @@ TARGETS = {
         "ld": REPO / "hook" / "ap_ofdm.ld",
         "out": REPO / "follow" / "ap_ofdm_log.bin",
         "defs": ["-DS2_RXLOG=1"],
-        "max_bytes": 163840,
+        "max_bytes": 196608,
         "expect_sp": 0x2006E500,
         "vtor_base": 0x00000400,
     },
@@ -86,7 +117,7 @@ TARGETS = {
         "ld": REPO / "hook" / "ap_ofdm.ld",
         "out": REPO / "follow" / "ap_ofdm_steady.bin",
         "defs": ["-DS2_DEM_DELAY=3"],
-        "max_bytes": 163840,
+        "max_bytes": 196608,
         "expect_sp": 0x2006E500,
         "vtor_base": 0x00000400,
     },
@@ -95,7 +126,7 @@ TARGETS = {
         "ld": REPO / "hook" / "ap_ofdm.ld",
         "out": REPO / "follow" / "ap_ofdm_steady_log.bin",
         "defs": ["-DS2_DEM_DELAY=3", "-DS2_RXLOG=1"],
-        "max_bytes": 163840,
+        "max_bytes": 196608,
         "expect_sp": 0x2006E500,
         "vtor_base": 0x00000400,
     },
@@ -105,7 +136,7 @@ TARGETS = {
         "ld": REPO / "hook" / "cp_ofdm.ld",
         "out": REPO / "follow" / "cp_ofdm_every2.bin",
         "defs": ["-DS2_CP_FOLLOW_FAST=1", "-DS2_CP_FOLLOW_EVERY2=1"],
-        "max_bytes": 65536,
+        "max_bytes": 98304,
         "expect_sp": 0x2006DE50,
         "vtor_base": 0x00000000,
     },
@@ -115,7 +146,7 @@ TARGETS = {
         "ld": REPO / "hook" / "ap_ofdm.ld",
         "out": REPO / "follow" / "ap_ofdm_refine_log.bin",
         "defs": ["-DS2_AP_REFINE=1", "-DS2_RXLOG=1"],
-        "max_bytes": 163840,
+        "max_bytes": 196608,
         "expect_sp": 0x2006E500,
         "vtor_base": 0x00000400,
     },
@@ -124,7 +155,7 @@ TARGETS = {
         "ld": REPO / "hook" / "ap_ofdm.ld",
         "out": REPO / "follow" / "ap_ofdm_steady_refine.bin",
         "defs": ["-DS2_DEM_DELAY=3", "-DS2_AP_REFINE=1"],
-        "max_bytes": 163840,
+        "max_bytes": 196608,
         "expect_sp": 0x2006E500,
         "vtor_base": 0x00000400,
     },
@@ -133,7 +164,7 @@ TARGETS = {
         "ld": REPO / "hook" / "ap_ofdm.ld",
         "out": REPO / "follow" / "ap_ofdm_steady_refine_log.bin",
         "defs": ["-DS2_DEM_DELAY=3", "-DS2_AP_REFINE=1", "-DS2_RXLOG=1"],
-        "max_bytes": 163840,
+        "max_bytes": 196608,
         "expect_sp": 0x2006E500,
         "vtor_base": 0x00000400,
     },
@@ -142,11 +173,68 @@ TARGETS = {
         "ld": REPO / "hook" / "cp_ofdm.ld",
         "out": REPO / "follow" / "cp_ofdm_steady.bin",
         "defs": ["-DS2_CP_FOLLOW_FAST=1", "-DS2_FOLLOW2_LEAD=1u", "-DS2_FOLLOW2_SPAN=0u"],
-        "max_bytes": 65536,
+        "max_bytes": 98304,
+        "expect_sp": 0x2006DE50,
+        "vtor_base": 0x00000000,
+    },
+    # "Steadier (short)": the symbols wait two banks (8 symbols) instead of three, and the CP makes weights from every
+    # 2nd bank, so they still meet the symbols they were made from or the next ones. The CP image belongs to all four.
+    "ap-steady8": {
+        "src": REPO / "hook" / "ap_ofdm.c",
+        "ld": REPO / "hook" / "ap_ofdm.ld",
+        "out": REPO / "follow" / "ap_ofdm_steady8.bin",
+        "defs": ["-DS2_DEM_DELAY=2"],
+        "max_bytes": 196608,
+        "expect_sp": 0x2006E500,
+        "vtor_base": 0x00000400,
+    },
+    "ap-steady8-log": {
+        "src": REPO / "hook" / "ap_ofdm.c",
+        "ld": REPO / "hook" / "ap_ofdm.ld",
+        "out": REPO / "follow" / "ap_ofdm_steady8_log.bin",
+        "defs": ["-DS2_DEM_DELAY=2", "-DS2_RXLOG=1"],
+        "max_bytes": 196608,
+        "expect_sp": 0x2006E500,
+        "vtor_base": 0x00000400,
+    },
+    "ap-steady8-refine": {
+        "src": REPO / "hook" / "ap_ofdm.c",
+        "ld": REPO / "hook" / "ap_ofdm.ld",
+        "out": REPO / "follow" / "ap_ofdm_steady8_refine.bin",
+        "defs": ["-DS2_DEM_DELAY=2", "-DS2_AP_REFINE=1"],
+        "max_bytes": 196608,
+        "expect_sp": 0x2006E500,
+        "vtor_base": 0x00000400,
+    },
+    "ap-steady8-refine-log": {
+        "src": REPO / "hook" / "ap_ofdm.c",
+        "ld": REPO / "hook" / "ap_ofdm.ld",
+        "out": REPO / "follow" / "ap_ofdm_steady8_refine_log.bin",
+        "defs": ["-DS2_DEM_DELAY=2", "-DS2_AP_REFINE=1", "-DS2_RXLOG=1"],
+        "max_bytes": 196608,
+        "expect_sp": 0x2006E500,
+        "vtor_base": 0x00000400,
+    },
+    "cp-steady8": {
+        "src": REPO / "hook" / "cp_ofdm.c",
+        "ld": REPO / "hook" / "cp_ofdm.ld",
+        "out": REPO / "follow" / "cp_ofdm_steady8.bin",
+        "defs": ["-DS2_CP_FOLLOW_FAST=1", "-DS2_CP_FOLLOW_EVERY2=1", "-DS2_FOLLOW2_LEAD=1u", "-DS2_FOLLOW2_SPAN=0u"],
+        "max_bytes": 98304,
         "expect_sp": 0x2006DE50,
         "vtor_base": 0x00000000,
     },
 }
+
+
+# The Goggles N3's AP images: each one the N3 can pick, with S2_AP_LEVEL (every antenna's level for the HUD), written
+# straight to ../assets/ap_ofdm4*_lv.bin. "--target n3level" builds them all. The extra-log images have none: the log
+# uses the same word of the packet.
+N3_LEVEL = {"ap": "4f2", "ap-plain": "4", "ap-doubt": "4fd2", "ap-steady": "4s2", "ap-steady-doubt": "4sd2",
+            "ap-refine": "4h2", "ap-steady-refine": "4sh2", "ap-steady8": "4s8", "ap-steady8-refine": "4s8h"}
+for _base, _name in N3_LEVEL.items():
+    TARGETS[_base + "-n3level"] = dict(TARGETS[_base], out=REPO.parent / "assets" / f"ap_ofdm{_name}_lv.bin",
+                                       defs=[*TARGETS[_base].get("defs", []), "-DS2_AP_LEVEL=1"])
 
 
 def find_ndk() -> Path | None:
@@ -326,10 +414,108 @@ def compile_image(kind: str, tool: object, cfg: dict) -> tuple[bytes, bytes]:
         return bin_path.read_bytes(), elf.read_bytes()
 
 
+BUILD_INFO_H = REPO / "hook" / "s2" / "s2_build_info.h"
+
+
+def _git_out(args: list[str], default: str) -> str:
+    try:
+        r = subprocess.run(["git", *args], cwd=REPO, capture_output=True, text=True, check=True)
+        out = r.stdout.strip()
+        return out if out else default
+    except Exception:
+        return default
+
+
+def _source_digest() -> str:
+    h = hashlib.sha256()
+    paths: list[Path] = []
+    for sub in ("hook", "view"):
+        base = REPO / sub
+        if base.is_dir():
+            for p in sorted(base.rglob("*")):
+                if p.is_file() and p.suffix in (".c", ".h", ".ld") and p.resolve() != BUILD_INFO_H.resolve():
+                    paths.append(p)
+    mod_json = REPO / "mod.json"
+    if mod_json.is_file():
+        paths.append(mod_json)
+    for p in paths:
+        rel = p.relative_to(REPO).as_posix()
+        h.update(rel.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(p.read_bytes().replace(b"\r\n", b"\n"))
+        h.update(b"\x00")
+    return h.hexdigest()[:8]
+
+
+def _mod_json() -> Path:
+    # here REPO is ant4/, the mod's mod.json is one level up
+    for p in (REPO / "mod.json", REPO.parent / "mod.json"):
+        if p.is_file():
+            return p
+    return REPO / "mod.json"
+
+
+def _repo_slug() -> str:
+    mod_json = _mod_json()
+    url = ""
+    if mod_json.is_file():
+        try:
+            data = json.loads(mod_json.read_text(encoding="utf-8"))
+            url = str(data.get("links", {}).get("source", ""))
+        except Exception:
+            url = ""
+    if not url:
+        url = _git_out(["remote", "get-url", "origin"], "")
+    m = re.search(r"github\.com[:/]([^/\s]+/[^/\s.]+)", url)
+    if m:
+        return m.group(1)
+    return url.rstrip("/") or "unknown-repo"
+
+
+def _mod_version() -> str:
+    mod_json = _mod_json()
+    if mod_json.is_file():
+        try:
+            data = json.loads(mod_json.read_text(encoding="utf-8"))
+            v = str(data.get("version", "")).strip()
+            if v:
+                return v
+        except Exception:
+            pass
+    return "0.0.0"
+
+
+def stamp_build_info() -> None:
+    repo = _repo_slug().replace('"', "")
+    ver = _mod_version().replace('"', "")
+    branch = _git_out(["rev-parse", "--abbrev-ref", "HEAD"], "detached").replace('"', "")
+    git_sha = _git_out(["rev-parse", "--short", "HEAD"], "nogit").replace('"', "")
+    src_hash = _source_digest()
+    content = (
+        "/* SPDX-License-Identifier: MIT */\n"
+        "/* Auto-generated by hook/build_ap_ofdm.py — build and fork provenance stamp. */\n"
+        "#ifndef S2_BUILD_INFO_H\n"
+        "#define S2_BUILD_INFO_H\n\n"
+        f'#define S2_BUILD_REPO   "{repo}"\n'
+        f'#define S2_BUILD_VER    "{ver}"\n'
+        f'#define S2_BUILD_BRANCH "{branch}"\n'
+        f'#define S2_BUILD_GIT    "{git_sha}"\n'
+        f'#define S2_BUILD_SRC    "{src_hash}"\n'
+        '#define S2_BUILD_ID     S2_BUILD_REPO "@" S2_BUILD_GIT " src=" S2_BUILD_SRC " (" S2_BUILD_BRANCH " v" S2_BUILD_VER ")"\n\n'
+        "#endif /* S2_BUILD_INFO_H */\n"
+    )
+    if not BUILD_INFO_H.is_file() or BUILD_INFO_H.read_text(encoding="utf-8") != content:
+        BUILD_INFO_H.write_text(content, encoding="utf-8", newline="\n")
+        print(f"[stamp] {BUILD_INFO_H.relative_to(REPO)} -> {repo}@{git_sha} src={src_hash} ({branch} v{ver})")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Build or verify hard-float assets/{ap,cp}_ofdm.bin")
-    ap.add_argument("--target", choices=("ap", "ap-refine", "ap-refine-log", "cp", "cp-fast", "ap-log", "cp-every2", "ap-steady",
-                                         "ap-steady-log", "ap-steady-refine", "ap-steady-refine-log", "cp-steady", "all"),
+    ap.add_argument("--target", choices=("ap", "ap-plain", "ap-refine", "ap-refine-log", "cp", "cp-fast", "ap-log", "cp-every2", "ap-steady",
+                                         "ap-doubt", "ap-steady-doubt",
+                                         "ap-steady-log", "ap-steady-refine", "ap-steady-refine-log", "cp-steady", "ap-steady8",
+                                         "ap-steady8-log", "ap-steady8-refine", "ap-steady8-refine-log", "cp-steady8", "all",
+                                         "n3level", *[k + "-n3level" for k in N3_LEVEL]),
                     default="all",
                     help="Which Cortex-M7 image(s) to build (default: all)")
     ap.add_argument("--toolchain", choices=("auto", "zig", "ndk", "gcc"), default="auto")
@@ -340,7 +526,8 @@ def main() -> int:
                     help="Inspect committed assets header/size without compiling")
     args = ap.parse_args()
 
-    keys = ["ap", "cp"] if args.target == "all" else [args.target]
+    keys = (["ap", "cp"] if args.target == "all" else
+            [k + "-n3level" for k in N3_LEVEL] if args.target == "n3level" else [args.target])
 
     if args.verify:
         for k in keys:
@@ -350,6 +537,9 @@ def main() -> int:
                 raise SystemExit(f"ERROR: {out} not found")
             verify_binary(out.read_bytes(), cfg)
         return 0
+
+    if not args.check:
+        stamp_build_info()
 
     kind, tool = detect_toolchain(args.toolchain, args.zig)
     for k in keys:
@@ -365,15 +555,15 @@ def main() -> int:
             existing = out.read_bytes()
             if existing != raw:
                 raise SystemExit(
-                    f"ERROR: {out.relative_to(REPO)} differs from rebuilt output "
+                    f"ERROR: {os.path.relpath(out, REPO)} differs from rebuilt output "
                     f"(committed {len(existing)} B vs rebuilt {len(raw)} B). "
                     "Re-run build_ap_ofdm.py with the pinned toolchain if firmware changed."
                 )
-            print(f"[check] {out.relative_to(REPO)} matches byte-for-byte ({len(raw)} B)")
+            print(f"[check] {os.path.relpath(out, REPO)} matches byte-for-byte ({len(raw)} B)")
         else:
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_bytes(raw)
-            print(f"[write] {out.relative_to(REPO)} ({len(raw)} B)")
+            print(f"[write] {os.path.relpath(out, REPO)} ({len(raw)} B)")
     return 0
 
 

@@ -6,7 +6,8 @@
  * the file: here it gets the bytes, so that a test can give it some. /cali/sdr/nvram/amt.bin is only read, never written.
  *   - a header of 0x50 bytes that begins with "SDRH", then the payload:
  *     +0x7c..+0x7f: step in MHz of the Band 4 table per antenna (0: 20 MHz)
- *     +0x608 + ant*30: 15 pairs of int8 { LNA on, LNA bypassed }, from 5725 MHz up. The first of each pair is used.
+ *     +0x608 + ant*30: 15 pairs of int8 { LNA on, LNA bypassed }, from 5725 MHz up. The first of each pair is used,
+ *     the second only on the N3.
  */
 #ifndef AMT_TRIM_H
 #define AMT_TRIM_H
@@ -17,8 +18,9 @@
 
 #define AMT_TRIM_FILE_MIN (0x50 + 0x608 + 4 * 30)
 
-/* 1: trim[0..3] in steps of the gain table, clamped to -12..12; 0: not such a file, all four 0 */
-static inline int amt_trim_parse(const uint8_t *buf, size_t got, int freq_mhz, int8_t trim[4]) {
+/* 1: trim[0..3] in steps of the gain table, clamped to -12..12; 0: not such a file, all four 0.
+ * bypassed: 0 the values with the LNA on, 1 those with it bypassed (N3 only, not in earlynerd's) */
+static inline int amt_trim_parse_lna(const uint8_t *buf, size_t got, int freq_mhz, int bypassed, int8_t trim[4]) {
     trim[0] = trim[1] = trim[2] = trim[3] = 0;
     if (!buf || got < AMT_TRIM_FILE_MIN || memcmp(buf, "SDRH", 4) != 0) return 0;
     const uint8_t *p = buf + 0x50;
@@ -30,12 +32,16 @@ static inline int amt_trim_parse(const uint8_t *buf, size_t got, int freq_mhz, i
         int idx = (step == 10u) ? (df / 10) : ((df / (int)step) * ((int)step / 10) + 1);
         if (idx < 0)  idx = 0;
         if (idx > 14) idx = 14;
-        int8_t t = (int8_t)p[0x608 + a * 30 + idx * 2 + 0];
+        int8_t t = (int8_t)p[0x608 + a * 30 + idx * 2 + (bypassed ? 1 : 0)];
         if (t < -12) t = -12;
         if (t >  12) t =  12;
         trim[a] = t;
     }
     return 1;
+}
+
+static inline int amt_trim_parse(const uint8_t *buf, size_t got, int freq_mhz, int8_t trim[4]) {
+    return amt_trim_parse_lna(buf, got, freq_mhz, 0, trim);
 }
 
 static inline uint32_t amt_trim_pack(const int8_t trim[4]) {

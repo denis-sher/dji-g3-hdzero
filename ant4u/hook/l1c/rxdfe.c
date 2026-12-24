@@ -3,6 +3,9 @@
 #include "../s2/s2_cm7.h"
 #include "../s2/s2_hw.h"
 #include "rxdfe.h"
+#if defined(S2_BOARD_N3)
+#include "rfic.h"
+#endif
 
 #define RXDFE_GLOB_BASE   0x52040000u
 #define RXDFE_LANE0_BASE  0x52041000u
@@ -196,6 +199,10 @@ static void fire_rxdfe_sequencer(uint32_t ant_mask)
      * Includes live-verified stock Band 4 RX-only FEM GPIO commands (0x5200e044..0x5200e050):
      *   - 2-ant (ANT2+3): 0x2101, 0x2948
      *   - 4-ant (ANT0..3): 0x2103, 0x29d8 (cleared by 0x2900 in s2_amt_lite_rxdfe_stop). */
+#if defined(S2_BOARD_N3)
+    uint32_t fem[3];
+    s2_amt_lite_n3_fem_cmds(fem);
+#else
     uint32_t fem_b1 = 0u;
     uint32_t fem_b2 = 0u;
     if (ant_mask & 0x01u) fem_b1 |= 0x10u;
@@ -204,11 +211,10 @@ static void fire_rxdfe_sequencer(uint32_t ant_mask)
     if (ant_mask & 0x08u) fem_b1 |= 0x40u;
     if (ant_mask & 0x03u) fem_b2 |= 0x02u;
     if (ant_mask & 0x0cu) fem_b2 |= 0x01u;
+    const uint32_t fem[3] = { 0x21000001u | (fem_b2 << 16), 0x21000001u | (fem_b2 << 16), 0x29000001u | (fem_b1 << 16) };
+#endif
     uint32_t seq_on[14] = {
-        0x00000001u,
-        0x21000001u | (fem_b2 << 16),
-        0x21000001u | (fem_b2 << 16),
-        0x29000001u | (fem_b1 << 16),
+        0x00000001u, fem[0], fem[1], fem[2],
         0x23890001u, 0x238b0001u, 0x238d0001u, 0x238f0001u,
         0x38800001u | m, 0x30010a8cu | m, 0x3800000au | m, 0x10000000u,
         0x00000001u, 0x00000001u,

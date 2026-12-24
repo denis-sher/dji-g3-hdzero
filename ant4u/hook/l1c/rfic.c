@@ -19,6 +19,14 @@
 #define RC_POLL_LIMIT 100u
 #define RC_DONE (1u << 5)
 
+/* Board differences. Port numbers in this file are logical: port 0 = antennas 0/1. */
+#if defined(S2_BOARD_N3)
+#include "rfic_n3.h"
+#define RF_SPI_PORT(port) RF_N3_SPI_PORT(port)
+#else
+#define RF_SPI_PORT(port) (port)
+#endif
+
 struct reg16_pair {
     uint16_t off;
     uint16_t val;
@@ -46,9 +54,33 @@ static void rf_gpio_set(uint32_t pin, int high)
     else      *reg &= ~bit;
 }
 
+#if defined(S2_BOARD_N3)
+/* Which block drives each pad: with 0x00010060 the RF GPIO controller (0x5200c8xx) does, one word per pad. DJI's N3
+ * firmware sets the 31 words from 0x400050d0 to that. Read on an N3 (2026-12-23) under our firmware they hold 0x10015 or
+ * 0x11, so the amplifier enables and antenna switches written to 0x5200c8xx did not reach their pads. The values found
+ * before the first write are kept and can be put back; the first is told to the viewer (S2_AMT_LITE_N3_RF_PINS). */
+#define RF_PINS_REG   0x400050d0u
+#define RF_PINS_COUNT 31u
+#define RF_PINS_GPIO  0x00010060u
+static uint32_t g_rf_pins_old[RF_PINS_COUNT], g_rf_pins_seen, g_rf_pins_off;
+
+static void rf_pins_apply(void)
+{
+    if (!g_rf_pins_seen) {
+        for (uint32_t i = 0u; i < RF_PINS_COUNT; i++) g_rf_pins_old[i] = S2_REG32(RF_PINS_REG + 4u * i);
+        g_rf_pins_seen = 1u;
+    }
+    for (uint32_t i = 0u; i < RF_PINS_COUNT; i++)
+        S2_REG32(RF_PINS_REG + 4u * i) = g_rf_pins_off ? g_rf_pins_old[i] : RF_PINS_GPIO;
+}
+#endif
+
 /* Cold-boot RFIC power rails and hardware reset pulse (stock L1C 0x7303763c / 0x7301a1ac). */
 static void rfic_hw_power_reset(void)
 {
+#if defined(S2_BOARD_N3)
+    rf_pins_apply();
+#endif
     S2_REG32(0x520000f8u) = 0u;
     S2_REG32(0x5200cc18u) = 0u;
     S2_REG32(0x5200cc38u) = 0u;
@@ -182,8 +214,8 @@ struct spi_port {
 
 static struct spi_port init_port(uint32_t port)
 {
-    uint32_t addr = RFIC_SPI_BASE + RFIC_SPI_STRIDE * port;
-    uint32_t companion = RFIC_SPI_COMPANION + RFIC_SPI_COMPANION_STRIDE * port;
+    uint32_t addr = RFIC_SPI_BASE + RFIC_SPI_STRIDE * RF_SPI_PORT(port);
+    uint32_t companion = RFIC_SPI_COMPANION + RFIC_SPI_COMPANION_STRIDE * RF_SPI_PORT(port);
     struct spi_port spi = { addr, (companion >> 8) << 1 };
 
     S2_REG32(addr + 0x10u) = SPI_CFG_WRITE;
@@ -384,6 +416,97 @@ static uint8_t gain_db_to_rfic_idx(int32_t gain_db, int32_t trim_steps)
     return k_band4_gain[(uint32_t)idx];
 }
 
+#if defined(S2_BOARD_N3)
+/* The external receive amplifiers, as DJI's N3 firmware drives them (docs/N3-L1C-MAP.md): each antenna has one pin
+ * pattern with its amplifier on and one with it bypassed. The amplifier is bypassed when the wanted gain falls to -1 dB
+ * and on again from +9 dB. While it is bypassed the RF chip gives 18 dB more, and the factory trim for that state counts
+ * instead of the usual one, so the sum stays about the same. The switch pins are 16 low, 17 high in both states. */
+#define N3_LNA_OFF_DB  (-1)
+#define N3_LNA_ON_DB   9
+#define N3_LNA_STEP_DB 18
+static uint32_t g_lna_old;              /* 0: DJI's values, 1: as before, 2: DJI's with the switches as before */
+static uint32_t g_lna_ants, g_lna_byp;  /* antennas in use, and those with the amplifier bypassed */
+static uint32_t g_lna_moves[4];
+static int8_t g_lna_byp_trim[4];
+
+static uint32_t n3_fem_amps(void)
+{
+    static const uint8_t on[4] = { 0x08u, 0x40u, 0x01u, 0x02u }, byp[4] = { 0x18u, 0xc0u, 0x00u, 0x00u };
+    static const uint8_t old[4] = { 0x10u, 0x80u, 0x08u, 0x40u };
+    uint32_t w = 0u;
+    for (uint32_t a = 0u; a < 4u; a++) {
+        if (!(g_lna_ants & (1u << a))) continue;
+        w |= g_lna_old == 1u ? old[a] : (g_lna_byp & (1u << a)) ? byp[a] : on[a];
+    }
+    return w;
+}
+
+static uint32_t n3_fem_switches(void)
+{
+    if (g_lna_old == 0u) return 0x02u;
+    return ((g_lna_ants & 0x03u) ? 0x02u : 0u) | ((g_lna_ants & 0x0cu) ? 0x01u : 0u);
+}
+
+/* The same as commands for the sequencer: two for the switches, one for the amplifiers */
+void s2_amt_lite_n3_fem_cmds(uint32_t cmd[3])
+{
+    if (g_lna_old == 0u) {              /* one pin each: 0x2100 is pin 16 low, 0x2103 is pin 17 high */
+        cmd[0] = 0x21000001u;
+        cmd[1] = 0x21030001u;
+    } else {
+        cmd[0] = cmd[1] = 0x21000001u | (n3_fem_switches() << 16);
+    }
+    cmd[2] = 0x29000001u | (n3_fem_amps() << 16);
+}
+
+static void n3_lna_start(uint32_t mask)
+{
+    g_lna_ants = mask;
+    g_lna_byp = 0u;
+    for (uint32_t a = 0u; a < 4u; a++) g_lna_moves[a] = 0u;
+}
+
+static void n3_lna_choose(uint32_t ant, int32_t gain_db)
+{
+    const uint32_t bit = 1u << ant;
+    if (g_lna_old == 1u) return;
+    if ((g_lna_byp & bit) ? gain_db < N3_LNA_ON_DB : gain_db > N3_LNA_OFF_DB) return;
+    g_lna_byp ^= bit;
+    if (g_lna_moves[ant] < 63u) g_lna_moves[ant]++;
+}
+
+void s2_amt_lite_n3_lna_set(uint32_t old, uint32_t trims)
+{
+    g_lna_old = old;
+    for (uint32_t a = 0u; a < 4u; a++) {
+        int32_t t = (int8_t)(trims >> (8u * a));
+        g_lna_byp_trim[a] = (int8_t)(t < -12 ? -12 : t > 12 ? 12 : t);
+    }
+}
+
+uint32_t s2_amt_lite_n3_lna_state(void)
+{
+    uint32_t w = g_lna_byp;
+    for (uint32_t a = 0u; a < 4u; a++) w |= g_lna_moves[a] << (8u + 6u * a);
+    return w;
+}
+#endif
+
+/* The RF chip's gain word for one antenna */
+static inline uint8_t ant_gain_word(uint32_t ant, int32_t gain_db)
+{
+#if defined(S2_BOARD_N3)
+    if (g_lna_byp & (1u << ant)) return gain_db_to_rfic_idx(gain_db + N3_LNA_STEP_DB, (int32_t)g_lna_byp_trim[ant]);
+#endif
+    return gain_db_to_rfic_idx(gain_db, (int32_t)g_rx_gain_trim[ant]);
+}
+
+#if defined(S2_BOARD_N3)
+/* ADC lane reg 0x10: DJI's N3 firmware holds 2 while receiving, this driver 0 (docs/N3-L1C-MAP.md). What it does is not
+ * known. A test (S2_AMT_LITE_N3_ADC), off by default; the value found before is put back. */
+static uint32_t g_adc_dji, g_adc_old[4], g_adc_changed;
+#endif
+
 static void rx_adc_enable_lane(uint32_t lane, int enable)
 {
     uint32_t base = AFE_BASE + 0x1000u + lane * 0x100u;
@@ -393,6 +516,16 @@ static void rx_adc_enable_lane(uint32_t lane, int enable)
         S2_REG32(base + 0x54u) = 1u;
         S2_REG32(base + 0x5cu) = 0u;
         S2_REG32(base + 0x50u) = 1u;
+#if defined(S2_BOARD_N3)
+        if (g_adc_dji) {
+            if (!(g_adc_changed & (1u << lane))) g_adc_old[lane] = S2_REG32(base + 0x10u);
+            g_adc_changed |= 1u << lane;
+            S2_REG32(base + 0x10u) = 2u;
+        } else if (g_adc_changed & (1u << lane)) {
+            S2_REG32(base + 0x10u) = g_adc_old[lane];
+            g_adc_changed &= ~(1u << lane);
+        }
+#endif
         S2_REG32(base + 0x08u) = 1u;
         S2_REG32(base + 0x0cu) = 1u;
         S2_REG32(base + 0x04u) = 1u;
@@ -423,10 +556,35 @@ static enum s2_amt_lite_status rfic_start_port(uint32_t port, uint32_t pair_mask
         g_rfic_awake[port] = 1;
     }
 
+    /* Frequency-dependent words. The N3 reads them from its table; the Goggles 3
+     * build keeps the fixed values. */
+#if defined(S2_BOARD_N3)
+    const struct rf_n3_words n3 = rf_n3_words(tune->nf);
+#define RF_WORDS const
+#define W_B1_46  n3.b1_46
+#define W_B1_40  n3.b1_40
+#define W_B74_41 n3.b74_41
+#define W_B5_41  n3.b5_41
+#define W_B6_41  n3.b6_41
+#define W_B56_47 n3.b56_47
+#define W_B9_45  n3.b9_45
+#define W_B2_45  n3.b2_45
+#else
+#define RF_WORDS static const
+#define W_B1_46  0x4682u
+#define W_B1_40  0x4005u
+#define W_B74_41 0x4103u
+#define W_B5_41  0x4104u
+#define W_B6_41  0x4104u
+#define W_B56_47 0x4704u
+#define W_B9_45  0x4565u
+#define W_B2_45  0x4525u
+#endif
+
     /* 1. Band 4 PLL, VCO & LO distribution enable (stock L1C 0x7301a918: bank 1 0x47=0x1f, 0x54=0x1f;
      *    live 0x5200e804..0x5200e83c). Without 0x47/0x54=0x1f, rfic_cold_init leaves 0x54=0x00! */
-    static const uint16_t pll_pre[] = {
-        0x7c01u, 0x471fu, 0x541fu, 0x4682u, 0x583cu, 0x4005u, 0x4800u, 0x5627u, 0x5cbbu, 0x4952u,
+    RF_WORDS uint16_t pll_pre[] = {
+        0x7c01u, 0x471fu, 0x541fu, W_B1_46, 0x583cu, W_B1_40, 0x4800u, 0x5627u, 0x5cbbu, 0x4952u,
         0x7c00u, 0x0000u,
     };
     for (size_t i = 0u; i < sizeof(pll_pre) / sizeof(pll_pre[0]); i++) {
@@ -458,11 +616,11 @@ static enum s2_amt_lite_status rfic_start_port(uint32_t port, uint32_t pair_mask
 
     /* 2. Enable RFIC RX LNA/mixer/TIA banks 4..7 (stock L1C 0x7301a63e + table 0x46cc4:
      *    Band 4 RX banks 5 & 6 use 0x41=0x04, 0x47=0x04 at 5.8-5.9 GHz) */
-    static const uint16_t rx_fe[] = {
-        0x7c07u, 0x4103u, 0x4764u,
-        0x7c04u, 0x4103u, 0x4764u,
-        0x7c05u, 0x4104u, 0x4704u,
-        0x7c06u, 0x4104u, 0x4704u,
+    RF_WORDS uint16_t rx_fe[] = {
+        0x7c07u, W_B74_41, 0x4764u,
+        0x7c04u, W_B74_41, 0x4764u,
+        0x7c05u, W_B5_41, W_B56_47,
+        0x7c06u, W_B6_41, W_B56_47,
         0x7c00u,
     };
     for (size_t i = 0u; i < sizeof(rx_fe) / sizeof(rx_fe[0]); i++) {
@@ -472,8 +630,8 @@ static enum s2_amt_lite_status rfic_start_port(uint32_t port, uint32_t pair_mask
     }
 
     /* 3. Apply initial RX gain (with per-antenna factory AMT trim) & RX-ON latch strobes */
-    uint8_t ge = gain_db_to_rfic_idx(tune->gain_db, (int32_t)g_rx_gain_trim[port * 2u + 0u]);
-    uint8_t go = gain_db_to_rfic_idx(tune->gain_db, (int32_t)g_rx_gain_trim[port * 2u + 1u]);
+    uint8_t ge = ant_gain_word(port * 2u + 0u, tune->gain_db);
+    uint8_t go = ant_gain_word(port * 2u + 1u, tune->gain_db);
     if (pair_mask & 0x01u) {
         if (!spi_write(&spi, 0x25u, ge) ||
             !spi_write(&spi, 0x20u, 0x01u) ||
@@ -515,9 +673,9 @@ static enum s2_amt_lite_status rfic_start_port(uint32_t port, uint32_t pair_mask
     }
 
     /* 5. Enable Band 4 5.8 GHz RX LNA resonator banks 9 & 2 (live RX-only 0x5200e948..0x5200e974) */
-    static const uint16_t rx_lna_5g[] = {
-        0x7c09u, 0x4565u, 0x4101u,
-        0x7c02u, 0x4525u, 0x4101u,
+    RF_WORDS uint16_t rx_lna_5g[] = {
+        0x7c09u, W_B9_45, 0x4101u,
+        0x7c02u, W_B2_45, 0x4101u,
         0x7c03u, 0x4500u, 0x4100u,
         0x7c08u, 0x4500u, 0x4100u,
         0x7c00u,
@@ -546,6 +704,14 @@ enum s2_amt_lite_status s2_amt_lite_rf_start(const volatile struct s2_amt_lite_t
      *     (live-verified from stock 5.8 GHz timed buffer: 2-ant=0x2948, 4-ant=0x29d8).
      *   - Bank 2 (0x5200c818): ANT0/1 switch=0x02, ANT2/3 switch=0x01 (4-ant=0x2103);
      *     pins 18 & 20 (0x14) stay 0 so 5.8 GHz FEMs remain in full RX LNA high-gain. */
+#if defined(S2_BOARD_N3)
+    /* On the N3 those words are the bypassed amplifiers: n3_fem_amps() */
+    n3_lna_start(mask);
+    for (uint32_t a = 0u; a < 4u; a++) {
+        if (mask & (1u << a)) n3_lna_choose(a, tune->gain_db);
+    }
+    const uint32_t fem_rx_b1 = n3_fem_amps(), fem_rx_b2 = n3_fem_switches();
+#else
     uint32_t fem_rx_b1 = 0u;
     uint32_t fem_rx_b2 = 0u;
     if (mask & 0x01u) fem_rx_b1 |= 0x10u;
@@ -554,9 +720,13 @@ enum s2_amt_lite_status s2_amt_lite_rf_start(const volatile struct s2_amt_lite_t
     if (mask & 0x08u) fem_rx_b1 |= 0x40u;
     if (mask & 0x03u) fem_rx_b2 |= 0x02u;
     if (mask & 0x0cu) fem_rx_b2 |= 0x01u;
+#endif
     S2_REG32(0x5200c868u) = 0u;
     S2_REG32(0x5200c86cu) = 0u;
     S2_REG32(0x5200c870u) = 0u;
+#if defined(S2_BOARD_N3)
+    rf_pins_apply();
+#endif
     S2_REG32(0x5200c814u) = fem_rx_b1;
     S2_REG32(0x5200c818u) = fem_rx_b2;
     S2_REG32(0x5200c82cu) = 0x000000f0u;
@@ -582,13 +752,13 @@ static enum s2_amt_lite_status rfic_port_set_gain(uint32_t port, uint32_t pair_m
     struct spi_port spi = init_port(port);
     if (!spi_write(&spi, 0x7cu, 0x00u)) return S2_AMT_LITE_TIMEOUT;
     if (pair_mask & 0x01u) {
-        uint8_t ge = gain_db_to_rfic_idx(gain_even_db, (int32_t)g_rx_gain_trim[port * 2u + 0u]);
+        uint8_t ge = ant_gain_word(port * 2u + 0u, gain_even_db);
         if (!spi_write(&spi, 0x25u, ge) ||
             !spi_write(&spi, 0x21u, 0x7du) ||
             !spi_write(&spi, 0x21u, 0x7cu)) return S2_AMT_LITE_TIMEOUT;
     }
     if (pair_mask & 0x02u) {
-        uint8_t go = gain_db_to_rfic_idx(gain_odd_db, (int32_t)g_rx_gain_trim[port * 2u + 1u]);
+        uint8_t go = ant_gain_word(port * 2u + 1u, gain_odd_db);
         if (!spi_write(&spi, 0x2du, go) ||
             !spi_write(&spi, 0x29u, 0x7du) ||
             !spi_write(&spi, 0x29u, 0x7cu)) return S2_AMT_LITE_TIMEOUT;
@@ -739,10 +909,93 @@ enum s2_amt_lite_status s2_amt_lite_cal_dcoc(uint32_t ant_mask, uint32_t mode,
     return S2_AMT_LITE_OK;
 }
 
+#if defined(S2_BOARD_N3)
+/* Mean DC per lane over 8 windows, after 4 that are dropped so a change has taken effect */
+static int n3_dc_read(uint32_t mask, int32_t i_out[4], int32_t q_out[4])
+{
+    int32_t mi[4], mq[4];
+    for (unsigned a = 0u; a < 4u; a++) i_out[a] = q_out[a] = 0;
+    for (unsigned n = 0u; n < 12u; n++) {
+        if (!s2_amt_lite_rxdfe_measure_dc(mask, mi, mq)) return 0;
+        if (n < 4u) continue;
+        for (unsigned a = 0u; a < 4u; a++) { i_out[a] += mi[a]; q_out[a] += mq[a]; }
+    }
+    for (unsigned a = 0u; a < 4u; a++) { i_out[a] /= 8; q_out[a] /= 8; }
+    return 1;
+}
+
+/* One register of one RF bank, on both chips */
+static int n3_dc_write(uint32_t mask, uint8_t bank, uint8_t reg, uint8_t val)
+{
+    int ok = 1;
+    for (uint32_t p = 0u; p < 2u; p++) {
+        if (((mask >> (p * 2u)) & 3u) == 0u) continue;
+        struct spi_port spi = init_port(p);
+        ok &= rfic_write_bank_reg(&spi, bank, reg, val);
+    }
+    return ok;
+}
+
+static uint32_t n3_dc_word(int32_t i, int32_t q)
+{
+    return ((uint32_t)i & 0xffffu) | ((uint32_t)q << 16);
+}
+
+/* A measurement only: which DC there is and which register moves it. The registers are left at 0x08, as the cold
+ * init and the calibration leave them; the gain and the digital removal are put back. */
+enum s2_amt_lite_status s2_amt_lite_n3_dc_diag(uint32_t ant_mask, int32_t tuned_gain_db, uint32_t *out)
+{
+    if ((S2_REG32(AFE_LOCK_REGISTER) & 1u) == 0u) return S2_AMT_LITE_CLOCK_UNLOCKED;
+    const uint32_t mask = ant_mask & 0x0fu;
+    if (mask == 0u) return S2_AMT_LITE_BAD_ARGUMENT;
+    for (unsigned w = 0u; w < S2_N3_DC_DIAG_WORDS; w++) out[w] = 0u;
+
+    const int32_t gain[2] = { tuned_gain_db, 36 };
+    enum s2_amt_lite_status st = S2_AMT_LITE_OK;
+    for (unsigned g = 0u; g < 2u && st == S2_AMT_LITE_OK; g++) {
+        st = s2_amt_lite_rf_set_gain(mask, gain[g], gain[g]);
+        for (unsigned off = 0u; off < 2u && st == S2_AMT_LITE_OK; off++) {
+            uint32_t *block = out + (g * 2u + off) * S2_N3_DC_DIAG_BLOCK;
+            int32_t ilo[4], qlo[4], ihi[4], qhi[4];
+            s2_amt_lite_rxdfe_set_dcoc_bypass((int)off);
+            if (!n3_dc_read(mask, ilo, qlo)) { st = S2_AMT_LITE_TIMEOUT; break; }
+            for (unsigned a = 0u; a < 4u; a++) block[a] = n3_dc_word(ilo[a], qlo[a]);
+            for (unsigned b = 0u; b < 3u && st == S2_AMT_LITE_OK; b++) {
+                for (unsigned r = 0u; r < 4u; r++) {
+                    const uint8_t bank = (uint8_t)(5u + b), reg = (uint8_t)(0x4eu + r);
+                    const int ok = n3_dc_write(mask, bank, reg, 0u) && n3_dc_read(mask, ilo, qlo) &&
+                                   n3_dc_write(mask, bank, reg, 15u) && n3_dc_read(mask, ihi, qhi);
+                    (void)n3_dc_write(mask, bank, reg, 8u);
+                    if (!ok) { st = S2_AMT_LITE_TIMEOUT; break; }
+                    for (unsigned a = 0u; a < 4u; a++)
+                        block[4u + (b * 4u + r) * 4u + a] = n3_dc_word(ihi[a] - ilo[a], qhi[a] - qlo[a]);
+                }
+            }
+        }
+    }
+    s2_amt_lite_rxdfe_set_dcoc_bypass(0);
+    (void)s2_amt_lite_rf_set_gain(mask, tuned_gain_db, tuned_gain_db);
+    return st;
+}
+#endif
+
 enum s2_amt_lite_status s2_amt_lite_rf_set_gain(uint32_t ant_mask, int32_t gain_even_db,
                                                 int32_t gain_odd_db)
 {
     if ((S2_REG32(AFE_LOCK_REGISTER) & 1u) == 0u) return S2_AMT_LITE_CLOCK_UNLOCKED;
+#if defined(S2_BOARD_N3)
+    /* An amplifier goes off before the RF chip's gain goes up, and on after that gain went down */
+    const uint32_t was = g_lna_byp;
+    for (uint32_t a = 0u; a < 4u; a++) {
+        if (ant_mask & g_lna_ants & (1u << a)) n3_lna_choose(a, (a & 1u) ? gain_odd_db : gain_even_db);
+    }
+    const uint32_t back_on = was & ~g_lna_byp;
+    if (g_lna_byp & ~was) {
+        g_lna_byp |= back_on;
+        S2_REG32(0x5200c814u) = n3_fem_amps();
+        g_lna_byp &= ~back_on;
+    }
+#endif
     if (ant_mask & 0x03u) {
         enum s2_amt_lite_status st = rfic_port_set_gain(0u, ant_mask & 0x03u, gain_even_db, gain_odd_db);
         if (st != S2_AMT_LITE_OK) return st;
@@ -751,6 +1004,9 @@ enum s2_amt_lite_status s2_amt_lite_rf_set_gain(uint32_t ant_mask, int32_t gain_
         enum s2_amt_lite_status st = rfic_port_set_gain(1u, (ant_mask >> 2) & 0x03u, gain_even_db, gain_odd_db);
         if (st != S2_AMT_LITE_OK) return st;
     }
+#if defined(S2_BOARD_N3)
+    if (back_on) S2_REG32(0x5200c814u) = n3_fem_amps();   /* after a failure they stay bypassed */
+#endif
     return S2_AMT_LITE_OK;
 }
 

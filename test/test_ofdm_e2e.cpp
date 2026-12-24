@@ -1129,17 +1129,93 @@ static int run_sparrow2_hw27_iq66_test(const char *label, const hdz::Mode &tx_mo
     return pass ? 0 : 1;
 }
 
+/* The IQ recorder (view/iq_rec.h): native RXDFE 27.000 MS/s + HW +500 kHz NCO -> the hook's IQ88 packer (iqp_pack_iq88, from
+ * two-word ring records) in its frames of 15864 samples with their own shifts -> the frames as the recorder writes them
+ * (OFDM_E2E_IQP=<file>: kept for tools/iq2cs16.py) -> E3T. What was recorded is a picture again */
+static int run_iqrec_iq88_test(const char *label, const hdz::Mode &tx_mode, uint8_t exp_status, double cfo_hz) {
+    kp::hdztx::Options opt;
+    opt.mode = &tx_mode;
+    opt.offset_hz = cfo_hz - 500000.0;
+    opt.status = exp_status;
+    kp::hdztx::Transmitter tx(opt);
+    const size_t n40 = 10000000;
+    std::vector<int16_t> iq40(n40 * 2);
+    tx.next(iq40.data(), nullptr, n40);
+    const double nco_hz = (double(0x0084a9fau) / double(1ULL << 32)) * 247000000.0;
+    const double dph = 2.0 * M_PI * nco_hz / 40000000.0;
+    for (size_t i = 0; i < n40; i++) {
+        const double c = std::cos(dph * double(i)), s = std::sin(dph * double(i));
+        const double re = double(iq40[2 * i]), im = double(iq40[2 * i + 1]);
+        iq40[2 * i]     = int16_t(std::clamp(std::lround(re * c - im * s), -32768L, 32767L));
+        iq40[2 * i + 1] = int16_t(std::clamp(std::lround(re * s + im * c), -32768L, 32767L));
+    }
+    std::vector<int16_t> iq27;
+    resample_40_to_2700_hq(iq40, iq27);
+    /* on the radio's 12-bit scale (full scale about 2047), as the ring holds them */
+    int32_t big = 1;
+    for (size_t i = 0; i < iq27.size(); i++) big = std::max(big, std::abs(int32_t(iq27[i])));
+    const double k = 1400.0 / double(big);
+    const size_t n27 = iq27.size() / 2;
+    std::vector<uint32_t> ring(2 * n27);
+    for (size_t i = 0; i < n27; i++) {
+        const int16_t I = int16_t(std::lround(iq27[2 * i] * k)), Q = int16_t(std::lround(iq27[2 * i + 1] * k));
+        ring[2 * i] = uint32_t(uint16_t(I)) | (uint32_t(uint16_t(Q)) << 16);
+        ring[2 * i + 1] = 0x7fff8000u;              /* the record's other word: never read */
+    }
+    const uint32_t FR = 15864u;
+    const char *keep = std::getenv("OFDM_E2E_IQP");
+    FILE *fo = keep ? std::fopen(keep, "wb") : nullptr;
+    ofdm_frontend_t *fe = ofdm_frontend_create(27000000u, 0.0, 8, OFDM_BAND_WIDE);
+    ofdm_resampler_t rs;
+    if (!fe || ofdm_resampler_init(&rs, 27000000u, 0.0, OFDM_BAND_WIDE) < 0) return 1;
+    if (ofdm_frontend_start_thread(fe) < 0) return 1;
+    CheckCtx ctx;
+    ofdm_frontend_set_row_cb(fe, on_row_check, &ctx);
+    std::vector<uint8_t> frame(sizeof(struct iqp_frame_hdr) + iqp_payload_bytes(IQP_FMT_IQ88_27M, FR));
+    std::vector<ofdm_cf_t> rs_out(ofdm_resampler_capacity(&rs, FR));
+    uint32_t shift = 99u, shifts = 0u, seq = 0u;
+    uint32_t pk = 0u;
+    for (size_t i = 0; i < 65536 && i < n27; i += 16) IQP_PEAK_UPDATE(pk, ring[2 * i]);
+    shift = iqp_pick_shift(IQP_FMT_IQ88_27M, pk, shift);
+    for (size_t off = 0; off + FR <= n27; off += FR) {
+        struct iqp_frame_hdr h;
+        const uint32_t peak = iqp_pack_iq88(&ring[2 * off], FR, shift, frame.data() + sizeof h);
+        h.magic = IQP_MAGIC; h.seq = uint16_t(seq++); h.fmt = IQP_FMT_IQ88_27M; h.shift = uint8_t(shift);
+        h.n = uint16_t(FR); h.peak = uint16_t(std::min(peak, 0xffffu)); h.lost = 0u;
+        std::memcpy(frame.data(), &h, sizeof h);
+        if (fo) std::fwrite(frame.data(), 1, frame.size(), fo);
+        const size_t got = ofdm_resampler_process_iq88(&rs, frame.data() + sizeof h, FR, h.shift, rs_out.data());
+        ofdm_frontend_push_resampled(fe, rs_out.data(), got, on_frame_check, &ctx);
+        const uint32_t ns = iqp_pick_shift(IQP_FMT_IQ88_27M, peak, shift);
+        shifts += ns != shift;
+        shift = ns;
+    }
+    if (fo) std::fclose(fo);
+    ofdm_frontend_drain(fe);
+    ofdm_status_t st;
+    ofdm_frontend_status(fe, &st);
+    const ofdm_osd_t *osd = ofdm_frontend_osd(fe);
+    const bool pass = st.locked && st.dropped == 0 && ctx.frames >= 5 && ctx.bar_checks_ok == ctx.frames &&
+                      ctx.row_mismatches == 0 && st.evm_db <= -24.0 && osd->have_status && osd->status[0] == exp_status;
+    std::printf("[%s] shift=%u (changed %u) locked=%d frames=%llu dropped=%llu evm=%.1fdB status=0x%02x bar_ok=%d/%d row_mis=%d %s\n",
+                label, shift, shifts, st.locked, (unsigned long long)st.frames, (unsigned long long)st.dropped, st.evm_db,
+                osd->have_status ? osd->status[0] : 0, ctx.bar_checks_ok, ctx.frames, ctx.row_mismatches, pass ? "ok" : "FAIL");
+    ofdm_resampler_free(&rs);
+    ofdm_frontend_destroy(fe);
+    return pass ? 0 : 1;
+}
+
 /* Phase C end-to-end test: 2-antenna 27.000 MS/s TX -> Sparrow2 AP+DSP s2_ofdm_demod.h
  * (gather + Q15 MRC + rot_slice -> 480 B/sym s2_ofdm_sym_pkt) -> host ofdm_frontend_push_s2_pkt(). */
 static int run_sparrow2_phase_c_test(const char *label, const hdz::Mode &tx_mode,
-                                     ofdm_band_t band, uint8_t exp_status, double cfo_hz) {
+                                     ofdm_band_t band, uint8_t exp_status, double cfo_hz, double sec = 0.25) {
     kp::hdztx::Options opt;
     opt.mode = &tx_mode;
     opt.offset_hz = cfo_hz;
     opt.status = exp_status;
     kp::hdztx::Transmitter tx(opt);
 
-    const size_t n40 = 10000000;
+    const size_t n40 = size_t(sec * 40e6);
     std::vector<int16_t> iq40(n40 * 2);
     tx.next(iq40.data(), nullptr, n40);
 
@@ -1292,8 +1368,11 @@ static int run_sparrow2_phase_c_test(const char *label, const hdz::Mode &tx_mode
     ofdm_frontend_status(fe, &st);
     const ofdm_osd_t *osd = ofdm_frontend_osd(fe);
     const uint64_t max_drop = (&tx_mode == &hdz::k720p60) ? 0u : 2u;
+    /* the frames sent in sec, less the two before the mode was told, the first and the last */
+    const double per_frame = (double(tx_mode.long_every) * tx_mode.frame + 1.0) / tx_mode.long_every;
+    const int least = int(sec * 27e6 / (double(hdz::T) * per_frame)) - 4;
     const bool pass = st.locked && st.dropped <= max_drop &&
-                      ctx.frames >= 5 && ctx.bar_checks_ok == ctx.frames && ctx.row_mismatches == 0 &&
+                      ctx.frames >= std::max(5, least) && ctx.bar_checks_ok == ctx.frames && ctx.row_mismatches == 0 &&
                       st.evm_db <= -18.0 && osd->have_status && osd->status[0] == exp_status;
     std::printf("[%s] syms=%u sh=%d locked=%d mode=%s frames=%llu dropped=%llu evm=%.1fdB osd_pkts=%llu status=0x%02x bar_ok=%d/%d row_mis=%d %s\n",
                 label, syms_out, dem.sh, st.locked, st.mode ? st.mode->name : "?",
@@ -1302,6 +1381,109 @@ static int run_sparrow2_phase_c_test(const char *label, const hdz::Mode &tx_mode
                 ctx.bar_checks_ok, ctx.frames, ctx.row_mismatches, pass ? "ok" : "FAIL");
     ofdm_frontend_destroy(fe);
     return pass ? 0 : 1;
+}
+
+/* One transmitter for `sec` seconds over the native 27.000 MS/s IQ66 path (E3T), at a given SNR and with or without
+ * fades: what came of its frames. For comparing 540p90 (284 symbols a frame, 90 a second) with 720p60 (426, 60) under
+ * the same channel. */
+struct LongRun {
+    const char *mode = nullptr;
+    uint64_t frames = 0, dropped = 0;
+    int shown = 0, bars_ok = 0, row_mis = 0;
+    bool locked = false, status_ok = false;
+};
+
+static LongRun run_hw27_long(const hdz::Mode &tx_mode, int status, double snr_db, bool fades, double sec) {
+    kp::hdztx::Options opt;
+    opt.mode = &tx_mode;
+    opt.offset_hz = -15500.0;
+    opt.status = status;
+    opt.snr_db = snr_db;
+    opt.seed = 90u;
+    /* fades of 40 ms down to 3 % every 0.25 s: a few frames each, at another place in the frame every time */
+    if (fades) opt.fade_a = [](double t) { const double p = std::fmod(t, 0.25); return (p > 0.1 && p < 0.14) ? 0.03 : 1.0; };
+    kp::hdztx::Transmitter tx(opt);
+
+    const size_t n40 = size_t(sec * 40e6);
+    std::vector<int16_t> iq40(n40 * 2);
+    tx.next(iq40.data(), nullptr, n40);
+    std::vector<int16_t> iq27;
+    resample_40_to_2700_hq(iq40, iq27);
+    std::vector<int16_t>().swap(iq40);
+    const size_t n27 = iq27.size() / 2;
+    const uint32_t FR27 = 21152u;
+
+    uint32_t peak = 0;
+    for (size_t i = 0; i < iq27.size(); i += 32) peak = std::max(peak, uint32_t(std::abs(int(iq27[i]))));
+    uint32_t shift = iqp_pick_shift(IQP_FMT_IQ66_27M, peak, 99u);
+
+    LongRun r;
+    ofdm_frontend_t *fe = ofdm_frontend_create(27000000u, 0.0, 8, OFDM_BAND_WIDE);
+    ofdm_resampler_t rs;
+    if (!fe || ofdm_resampler_init(&rs, 27000000u, 0.0, OFDM_BAND_WIDE) < 0) return r;
+    CheckCtx ctx;
+    ofdm_frontend_set_row_cb(fe, on_row_check, &ctx);
+    std::vector<uint8_t> pkt(iqp_payload_bytes(IQP_FMT_IQ66_27M, FR27) + 4u);
+    std::vector<ofdm_cf_t> rs_out(ofdm_resampler_capacity(&rs, FR27));
+    for (size_t off = 0; off + FR27 <= n27; off += FR27) {
+        uint32_t fpk = 0;
+        for (size_t i = off; i < off + FR27; i += 16)
+            fpk = std::max({ fpk, uint32_t(std::abs(int(iq27[2 * i]))), uint32_t(std::abs(int(iq27[2 * i + 1]))) });
+        const uint32_t frame_shift = shift;
+        ofdm_pack_iq66_27m_ref(iq27.data() + 2 * off, FR27, uint8_t(frame_shift), pkt.data());
+        shift = iqp_pick_shift(IQP_FMT_IQ66_27M, fpk, frame_shift);
+        const size_t got = ofdm_resampler_process_iq66(&rs, pkt.data(), FR27, uint8_t(frame_shift), rs_out.data());
+        ofdm_frontend_push_resampled(fe, rs_out.data(), got, on_frame_check, &ctx);
+    }
+    ofdm_frontend_drain(fe);
+    ofdm_status_t st;
+    ofdm_frontend_status(fe, &st);
+    const ofdm_osd_t *osd = ofdm_frontend_osd(fe);
+    r.mode = st.mode ? st.mode->name : "?";
+    r.frames = st.frames;
+    r.dropped = st.dropped;
+    r.shown = ctx.frames;
+    r.bars_ok = ctx.bar_checks_ok;
+    r.row_mis = ctx.row_mismatches;
+    r.locked = st.locked;
+    r.status_ok = status < 0 || (osd->have_status && osd->status[0] == uint8_t(status));
+    ofdm_resampler_free(&rs);
+    ofdm_frontend_destroy(fe);
+    return r;
+}
+
+/* 540p90 against 720p60 over the same channel, a second each: 540p90 has to bring its 90 pictures a second about as
+ * whole as 720p60 its 60, stay in its mode through fades and long frames (one in 11), and not lose more of its
+ * pictures than 720p60. Without the data link 540p90 is not told from 1080p30 by its symbols (mode.h ModeReader), and
+ * no picture may be shown as another mode's. */
+static int run_540p90_vs_720p60() {
+    int fail = 0;
+    struct Case { const char *name; double snr; bool fades; } cases[] = {
+        { "clean", 30.0, false }, { "12 dB", 12.0, false }, { "fades", 30.0, true },
+    };
+    for (const Case &c : cases) {
+        const double sec = 1.0;
+        const LongRun a = run_hw27_long(hdz::k720p60, 0x99, c.snr, c.fades, sec);
+        const LongRun b = run_hw27_long(hdz::k540p90, 0xEE, c.snr, c.fades, sec);
+        const double fa = double(a.shown) / (sec * 60.0), fb = double(b.shown) / (sec * 90.0);
+        const double ga = a.shown ? double(a.bars_ok) / a.shown : 0.0, gb = b.shown ? double(b.bars_ok) / b.shown : 0.0;
+        const bool ok = b.locked && b.status_ok && std::strcmp(b.mode, "540p90") == 0 &&
+                        fb >= fa - 0.08 && gb >= ga - 0.08 &&
+                        (c.fades || c.snr < 20.0 || (fb >= 0.9 && gb == 1.0 && b.row_mis == 0));
+        std::printf("[E3T 27.0M 1 s %-5s] 720p60: %d/%d shown (%.0f %%), whole %d, dropped %llu | 540p90: %d/%d shown (%.0f %%), "
+                    "whole %d, dropped %llu, mode %s (nv12 %d/%d) %s\n",
+                    c.name, a.shown, int(sec * 60), 100.0 * fa, a.bars_ok, (unsigned long long)a.dropped,
+                    b.shown, int(sec * 90), 100.0 * fb, b.bars_ok, (unsigned long long)b.dropped, b.mode, a.row_mis, b.row_mis,
+                    ok ? "ok" : "FAIL");
+        fail |= !ok;
+    }
+    /* No data link: whatever is shown must be 540p90's own pictures, never cells laid out as 720p60 or 1080p30 */
+    const LongRun n = run_hw27_long(hdz::k540p90, -1, 30.0, false, 0.5);
+    const bool n_ok = n.bars_ok == n.shown && (n.shown == 0 || std::strcmp(n.mode, "540p90") == 0);
+    std::printf("[E3T 27.0M 540p90 without data link] shown %d (whole %d), mode %s %s\n", n.shown, n.bars_ok, n.mode,
+                n_ok ? "ok" : "FAIL");
+    fail |= !n_ok;
+    return fail;
 }
 
 int main(int argc, char **argv) {
@@ -1357,9 +1539,13 @@ int main(int argc, char **argv) {
     fail |= run_sparrow2_hw27_iq66_test("Sparrow2 HW 27.0M IQ66 720p60 +NCO",   hdz::k720p60, OFDM_BAND_WIDE, 0x99, -15500.0, false);
     fail |= run_sparrow2_hw27_iq66_test("Sparrow2 HW 27.0M IQ66 720p60 Mirror", hdz::k720p60, OFDM_BAND_WIDE, 0x99, -15500.0, true);
     fail |= run_sparrow2_hw27_iq66_test("Sparrow2 HW 27.0M IQ66 540p90 +NCO",   hdz::k540p90, OFDM_BAND_WIDE, 0xEE, -15500.0, false);
+    fail |= run_iqrec_iq88_test("IQ recorder HW 27.0M IQ88 720p60 +NCO", hdz::k720p60, 0x99, -15500.0);
     /* Sparrow2 Phase C standalone 2-ant MRC demodulator (AP+DSP -> 480 B/sym s2_ofdm_sym_pkt -> thin host) */
     fail |= run_sparrow2_phase_c_test("Sparrow2 Phase C 2-Ant MRC 720p60",      hdz::k720p60, OFDM_BAND_WIDE, 0x99, -15500.0);
     fail |= run_sparrow2_phase_c_test("Sparrow2 Phase C 2-Ant MRC 540p90",      hdz::k540p90, OFDM_BAND_WIDE, 0xEE,  +8200.0);
+    fail |= run_sparrow2_phase_c_test("Sparrow2 Phase C 2-Ant MRC 540p90 1 s",  hdz::k540p90, OFDM_BAND_WIDE, 0xEE,  +8200.0, 1.0);
+    /* 540p90 (90 pictures a second) over a second against 720p60 on the same channel */
+    fail |= run_540p90_vs_720p60();
 
     /* Verify clean-room NV12 pixel-QA analyzer accepts structured color-bar frames and rejects solid/snow frames */
     {

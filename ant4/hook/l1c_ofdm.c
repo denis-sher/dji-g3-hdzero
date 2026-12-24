@@ -3,6 +3,7 @@
 #define S2_CUSTOM_HARDFAULT 1
 #include "s2/s2_crt0.h"
 #include "s2/s2_cm7.h"
+#include "s2/s2_build_info.h"
 #include "s2/s2_l1c_amt.h"
 #include "s2/s2_l1c_amt_lite.h"
 #include "l1c/rfic.h"
@@ -10,8 +11,11 @@
 #include "l1c/rfic.c"
 #include "l1c/rxdfe.c"
 
-#define BAND4_LO_MIN_KHZ 5470000u
-#define BAND4_LO_MAX_KHZ 5970000u
+__attribute__((used))
+static const char g_l1c_build_tag[] = "S2BUILD:" S2_BUILD_ID;
+
+#define BAND4_LO_MIN_KHZ 5469500u
+#define BAND4_LO_MAX_KHZ 5970500u
 #define BAND4_RX_MASK 0x0fu
 #define ADC_CLOCK_HZ 247000000u
 #define RXDFE_RESAMPLER_STEP 0x2497b425u /* 27 MSPS from the 247 MHz, /8 path */
@@ -46,16 +50,19 @@ static uint32_t nco_step(int32_t offset_hz)
 static uint32_t configure(uint32_t center_khz, uint32_t ant_arg, int32_t gain_db)
 {
     uint32_t ant_mask   = ant_arg & 0xffffu;
-    uint32_t lo_off_khz = (ant_arg >> 16) & 0xffffu;
-    if (lo_off_khz > 500u) return S2_AMT_LITE_BAD_ARGUMENT;
-    uint32_t lo_khz = center_khz + lo_off_khz;
+    /* LO offset from the channel, signed kHz in bits 16..31: the receiver's own DC (its spur) lands this far from the
+     * middle. Below zero moves it deeper into the DC hole (view/load.h). Our encoding (s2_amt_lite_cfg_arg), not
+     * upstream's 15 bits with NARROW in bit 31: this L1C receives the wide band only. */
+    int32_t lo_off_khz = s2_amt_lite_cfg_lo_off(ant_arg);
+    if (lo_off_khz > 500 || lo_off_khz < -500) return S2_AMT_LITE_BAD_ARGUMENT;
+    uint32_t lo_khz = (uint32_t)((int32_t)center_khz + lo_off_khz);
     if (lo_khz < BAND4_LO_MIN_KHZ || lo_khz > BAND4_LO_MAX_KHZ ||
         ant_mask == 0u || (ant_mask & ~BAND4_RX_MASK) != 0u || gain_db < -15 || gain_db > 45) {
         return S2_AMT_LITE_BAD_ARGUMENT;
     }
     if (!mailbox.calibration_valid) return S2_AMT_LITE_NO_CALIBRATION;
 
-    uint32_t channel = (lo_khz - BAND4_LO_MIN_KHZ) / 1000u;
+    uint32_t channel = (lo_khz >= 5470000u) ? ((lo_khz - 5470000u) / 1000u) : 0u;
 
     /* Band 4 arm at 0x7301a38c. Keep the two shifts separate to match the
      * firmware's independent truncation of the LO and reference terms. */
@@ -79,7 +86,13 @@ static uint32_t configure(uint32_t center_khz, uint32_t ant_arg, int32_t gain_db
     tune->gain_db = gain_db;
     tune->pll_integer = divider;
     tune->pll_fraction = frac;
-    tune->nco_step = nco_step(((int32_t)lo_khz - (int32_t)center_khz) * 1000);
+    /* Keep RXDFE NCO at 0 Hz for small LO offsets (|lo_off| <= 150 kHz, e.g. -92/-58 kHz DC-hole
+     * centering): RXDFE's d[29] NCO runs BEFORE HW DCOC, so keeping d[29]=0 lets HW DCOC crush
+     * raw RFIC LO leakage at 0 Hz, and AP's phase-continuous CEVA-XC DSP NCO applies -lo_off_khz
+     * after SHARERAM (moving BOTH the cancelled LO spur and the HW DCOC notch cleanly to K=-3.5!). */
+    int32_t eff_lo_off_khz = (int32_t)lo_khz - (int32_t)center_khz;
+    tune->nco_step = (eff_lo_off_khz >= -150 && eff_lo_off_khz <= 150)
+                   ? 0u : nco_step(eff_lo_off_khz * 1000);
     tune->resampler_step = RXDFE_RESAMPLER_STEP;
     tune->lpf_cap = cap;
     tune->pll_words[0] = 0x0700u | (divider & 0xffu);

@@ -3,6 +3,8 @@
 #define _GNU_SOURCE
 #endif
 #include "hud.h"
+#include "n3_snr.h"
+#include "screen.h"
 #include "rec_mode.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -29,7 +31,8 @@
 #define TG_FILE_OVERLAY_LOCK "display/overlay.lock"
 #endif
 
-static int hud_popup_write_card(tg_popup_hdr *h, const uint32_t *card, int stride, int premultiplied) {
+/* card (cw x ch, at ox, oy in the overlay's frame) into the overlay, clear around it; only what changed, and that is told */
+static int hud_popup_write_card(tg_popup_hdr *h, const uint32_t *card, int stride, int ox, int oy, int cw, int ch, int premultiplied) {
     uint32_t seq = __atomic_load_n(&h->seq, __ATOMIC_RELAXED);
     int first = seq == 0;
     __atomic_store_n(&h->seq, seq + 1, __ATOMIC_RELAXED);
@@ -37,11 +40,12 @@ static int hud_popup_write_card(tg_popup_hdr *h, const uint32_t *card, int strid
     int x0 = h->w, y0 = h->h, x1 = 0, y1 = 0;
     uint32_t *o = tg_popup_pixels(h);
     for (int y = 0; y < h->h; y++) {
-        const uint32_t *s = card + (size_t)y * (size_t)stride;
+        const int in_y = y >= oy && y < oy + ch;
+        const uint32_t *s = in_y ? card + (size_t)(y - oy) * (size_t)stride : NULL;
         uint32_t *d = o + (size_t)y * (size_t)h->w;
         int lo = -1, hi = -1;
         for (int x = 0; x < h->w; x++) {
-            uint32_t p = s[x], a = p >> 24;
+            uint32_t p = in_y && x >= ox && x < ox + cw ? s[x - ox] : 0u, a = p >> 24;
             if (a != 255u && !premultiplied) {
                 uint32_t r = (((p >> 16) & 255u) * a + 127u) / 255u;
                 uint32_t g = (((p >>  8) & 255u) * a + 127u) / 255u;
@@ -113,7 +117,9 @@ static int g_battery;
 int hud_battery_known(void) { return __atomic_load_n(&g_battery, __ATOMIC_RELAXED); }
 
 void hud_params(const hud_in_t *in, const ofdm_settings_t *set, hud_shown_t *shown, g3h_params_t *out) {
-    static const int ROW[4] = { G3H_R0, G3H_R1, G3H_A2, G3H_A3 };
+    /* by mask bit; A2 and R0 are the left ones, which on the N3 come second */
+    static const int ROW[4] = { [0 ^ TG_ANTS_HUD_SWAP] = G3H_R0, [1 ^ TG_ANTS_HUD_SWAP] = G3H_R1,
+                                [2 ^ TG_ANTS_HUD_SWAP] = G3H_A2, [3 ^ TG_ANTS_HUD_SWAP] = G3H_A3 };
     memset(out, 0, sizeof *out);
     out->side = set->hud_side;
     out->vpos = set->hud_vpos;
@@ -124,7 +130,9 @@ void hud_params(const hud_in_t *in, const ofdm_settings_t *set, hud_shown_t *sho
     for (int a = 0; a < 4; a++) {
         if ((in->ants >> a) & 1u) out->used |= 1u << ROW[a];
     }
-    out->shown = set->diversity
+    /* every antenna whose meter is read, not only with diversity on: "strongest" still has all four receivers on */
+    const int meters = set->diversity || (in->ant_pwr[0] | in->ant_pwr[1] | in->ant_pwr[2] | in->ant_pwr[3]) != 0u;
+    out->shown = meters
         ? ((1u << G3H_A2) | (1u << G3H_A3) | (1u << G3H_R0) | (1u << G3H_R1))
         : (out->used ? out->used : (1u << G3H_A2));
     snprintf(out->channel, sizeof out->channel, "%.2s", in->channel[0] ? in->channel : "--");
@@ -135,7 +143,8 @@ void hud_params(const hud_in_t *in, const ofdm_settings_t *set, hud_shown_t *sho
         return;
     }
     out->cvbs_ok = 1;
-    settle(&shown->db, in->signal_db, 1);
+    if (in->signal_db == HUD_DB_NONE) shown->db = HUD_DB_NONE;
+    else settle(&shown->db, in->signal_db, 1);
     settle(&shown->evm10, in->evm_db_x10, 10);
     out->sig_db = shown->db;
     int bars = shown->evm10 < -165 ? 4 : shown->evm10 < -135 ? 3 : shown->evm10 < -105 ? 2 : 1;
@@ -151,7 +160,7 @@ void hud_params(const hud_in_t *in, const ofdm_settings_t *set, hud_shown_t *sho
             if (in->ant_pwr[a] > active_pwr) active_pwr = in->ant_pwr[a];
         }
     }
-    if (set->diversity && active_pwr > 0u) {
+    if (meters && active_pwr > 0u && shown->db != HUD_DB_NONE) {
         for (int a = 0; a < 4; a++) {
             if ((in->ants >> a) & 1u) continue;
             if (in->ant_pwr[a] == 0u) { out->bars[ROW[a]] = 0; continue; }
@@ -163,6 +172,23 @@ void hud_params(const hud_in_t *in, const ofdm_settings_t *set, hud_shown_t *sho
             const int adb = shown->ant_db[a];
             out->bars[ROW[a]] = adb >= -55 ? 4 : adb >= -65 ? 3 : adb >= -75 ? 2 : adb >= -85 ? 1 : 0;
         }
+    }
+    /* four combined and each one's signal known: that in its row, as HDZero's goggles do; the link's quality in a row of its own */
+    if ((in->ants & 0x0fu) == 0x0fu && (in->ant_dbm[0] | in->ant_dbm[1] | in->ant_dbm[2] | in->ant_dbm[3]) != 0) {
+        /* each antenna against its partner, the other of its kind: mask bits 0 and 1 are R (the N3's two middle
+         * patches), 2 and 3 are A (the outer ones). Against the strongest of all four a healthy outer antenna looked
+         * weak beside a patch. 4 bars within 5 dB, then 10, 16 and 24; strength as a whole is in ALL and the dB figure */
+        for (int a = 0; a < 4; a++)
+            if (in->ant_dbm[a] != 0) settle(&shown->ant_db[a], in->ant_dbm[a], 2);
+        for (int a = 0; a < 4; a++) {
+            const int below = in->ant_dbm[a ^ 1] == 0 ? 0 : shown->ant_db[a ^ 1] - shown->ant_db[a];
+#if TG_TUNE_LAYOUT == 2
+            if (in->ant_snr) { out->bars[ROW[a]] = n3_snr_bars(shown->ant_db[a] - N3_NOISE_DBM); continue; }  /* its own SNR */
+#endif
+            out->bars[ROW[a]] = in->ant_dbm[a] == 0 ? 0 : below <= 5 ? 4 : below <= 10 ? 3 : below <= 16 ? 2 : below <= 24 ? 1 : 0;
+        }
+        out->all = 1;
+        out->all_bars = bars;
     }
 }
 
@@ -180,11 +206,12 @@ int hud_publish(hud_out_t *o, const hud_card_t *c) {
         return u == 0 ? 1 : 0;
     }
     tg_popup_hdr *m = o->map;
-    if (m && m->x == c->x && m->y == c->y && m->w == c->w && m->h == c->h)
-        return hud_popup_write_card(m, c->px, c->w, 1);
+    int f[4];       /* the overlay's frame: the same while only the pills or the strip's width change (hud_card_frame) */
+    if (hud_card_frame(c, m != NULL, m ? m->x : 0, m ? m->y : 0, m ? m->w : 0, m ? m->h : 0, f))
+        return hud_popup_write_card(m, c->px, c->w, c->x - m->x, c->y - m->y, c->w, c->h, 1);
     char tmp[300];
     snprintf(tmp, sizeof tmp, "%s.new", o->path);
-    const size_t len = sizeof(tg_popup_hdr) + (size_t)c->w * (size_t)c->h * 4u;
+    const size_t len = sizeof(tg_popup_hdr) + (size_t)f[2] * (size_t)f[3] * 4u;
     const int fd = open(tmp, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) {
         if (o->map && !c->quiet) hud_withdraw(o);
@@ -197,8 +224,8 @@ int hud_publish(hud_out_t *o, const hud_card_t *c) {
         if (o->map && !c->quiet) hud_withdraw(o);
         return -1;
     }
-    *m = (tg_popup_hdr){ .magic = TG_POPUP_MAGIC, .x = c->x, .y = c->y, .w = c->w, .h = c->h };
-    hud_popup_write_card(m, c->px, c->w, 1);
+    *m = (tg_popup_hdr){ .magic = TG_POPUP_MAGIC, .x = f[0], .y = f[1], .w = f[2], .h = f[3] };
+    hud_popup_write_card(m, c->px, c->w, c->x - f[0], c->y - f[1], c->w, c->h, 1);
     if (rename(tmp, o->path) < 0) {
         munmap(m, len);
         unlink(tmp);
@@ -268,6 +295,7 @@ static int recorder_word(int *ll) {
 
 static void *run(void *arg) {
     (void)arg;
+    pthread_setname_np(pthread_self(), "oo_hud");
     const struct sched_param sp = { 0 };
     pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp);
     setpriority(PRIO_PROCESS, 0, 10);
@@ -283,6 +311,7 @@ static void *run(void *arg) {
     hud_battery_t batt = HUD_BATTERY_NONE;
     warn_t warn = { 0 };
     unsigned warned = 0;
+    int held_s = 0;     /* SIGNAL LOST · N S: its last seconds, while it stays after the picture came back (warn_gone) */
     long card_mb = -2;
     for (unsigned tick = 0;; tick++) {
         if (tick % 5 == 0) {
@@ -307,17 +336,20 @@ static void *run(void *arg) {
         const int rec = set.warnings != WARNINGS_ALL || word < 0 || set.recording == OFDM_REC_OFF ? -1 : dji_wanted && warn_rec(word) >= 0 ? dji : warn_rec(word);
         const warn_in_t wi = { .level = set.warnings, .locked = in.locked, .evm10 = in.evm_db_x10, .armed = in.armed, .rec_switch = in.rec_switch,
                                .rec = rec, .card_mb = card_mb, .batt_pct = in.batt_pct, .batt_charging = in.batt_charging,
-                               .lost = in.lost, .dji = dji, .dji_wanted = dji_wanted };
+                               .lost = in.lost, .held = in.held, .dji = dji, .dji_wanted = dji_wanted,
+                               .ll_no_card = cells_rec_no_card(mono_us()) };
         const unsigned w = warn_step(&warn, &wi);
         if (w != warned) fprintf(stderr, "hud: warnings 0x%02x (evm %.1f, armed %d, switch %d, recorder %d, card %ld MB, battery %d)\n", w,
                                  wi.evm10 * 0.1, wi.armed, wi.rec_switch, wi.rec, wi.card_mb, wi.batt_pct);
         warned = w;
-        char toast[48], rec_s[48];
+        char toast[48];
         toast_now(toast, sizeof toast);
-        rec_label(rec_s, sizeof rec_s, kind, card_mb);
-        const hud_card_t card = warn_card_draw_all(&g_cache, w, toast, rec_s);
+        /* DJI's camera view has the screen (screen_away): no card over it, and the UI shows its own battery */
+        const int away = screen_is_away();
+        if (in.held) held_s = in.held_s;
+        const hud_card_t card = away ? (hud_card_t){ 0 } : warn_card_draw_held(&g_cache, w, toast, NULL, held_s)   /* no REC line: DJI's own counter runs */;
         const int published = hud_publish(&out, &card) >= 0;
-        __atomic_store_n(&g_battery, published && g_cache.main_valid && batt.pct >= 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_battery, !away && published && g_cache.main_valid && batt.pct >= 0, __ATOMIC_RELAXED);
         if (wait_quit()) break;
     }
     __atomic_store_n(&g_battery, 0, __ATOMIC_RELAXED);

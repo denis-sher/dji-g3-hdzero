@@ -48,16 +48,23 @@ static uint32_t configure(uint32_t center_khz, uint32_t ant_arg, int32_t gain_db
 {
     uint32_t ant_mask   = ant_arg & 0xffffu;
     uint32_t narrow     = (ant_arg & S2_AMT_LITE_CFG_NARROW) ? 1u : 0u;
+#if defined(S2_BOARD_N3)
+    /* Bits [30:16] carry a 15-bit two's-complement signed LO offset in kHz (-500..+500); bit 31 is the narrow flag. */
+    uint32_t lo_raw     = (ant_arg >> 16) & 0x7fffu;
+    int32_t  lo_off_khz = (lo_raw & 0x4000u) ? (int32_t)(lo_raw | 0xffff8000u) : (int32_t)lo_raw;
+    if (lo_off_khz < -500 || lo_off_khz > 500) return S2_AMT_LITE_BAD_ARGUMENT;
+#else
     uint32_t lo_off_khz = (ant_arg >> 16) & 0x7fffu;
     if (lo_off_khz > 500u) return S2_AMT_LITE_BAD_ARGUMENT;
-    uint32_t lo_khz = center_khz + lo_off_khz;
+#endif
+    uint32_t lo_khz = (uint32_t)((int32_t)center_khz + (int32_t)lo_off_khz);
     if (lo_khz < BAND4_LO_MIN_KHZ || lo_khz > BAND4_LO_MAX_KHZ ||
         ant_mask == 0u || (ant_mask & ~BAND4_RX_MASK) != 0u || gain_db < -15 || gain_db > 45) {
         return S2_AMT_LITE_BAD_ARGUMENT;
     }
     if (!mailbox.calibration_valid) return S2_AMT_LITE_NO_CALIBRATION;
 
-    uint32_t channel = (lo_khz - BAND4_LO_MIN_KHZ) / 1000u;
+    uint32_t channel = (lo_khz >= BAND4_LO_MIN_KHZ) ? (lo_khz - BAND4_LO_MIN_KHZ) / 1000u : 0u;
 
     /* Band 4 arm at 0x7301a38c. Keep the two shifts separate to match the
      * firmware's independent truncation of the LO and reference terms. */
@@ -81,7 +88,16 @@ static uint32_t configure(uint32_t center_khz, uint32_t ant_arg, int32_t gain_db
     tune->gain_db = gain_db;
     tune->pll_integer = divider;
     tune->pll_fraction = frac;
+#if defined(S2_BOARD_N3)
+    /* A small LO offset (moving the receiver's DC deeper into the DC hole) is taken out by the AP's DSP NCO, after the
+     * receiver's own DC removal has seen the DC at 0 Hz (ant4/hook/ap_ofdm.c, "..._lv" images). */
+    {
+        const int32_t eff = (int32_t)lo_khz - (int32_t)center_khz;
+        tune->nco_step = (eff >= -150 && eff <= 150) ? 0u : nco_step(eff * 1000);
+    }
+#else
     tune->nco_step = nco_step(((int32_t)lo_khz - (int32_t)center_khz) * 1000);
+#endif
     tune->resampler_step = narrow ? RXDFE_RESAMPLER_STEP_17M : RXDFE_RESAMPLER_STEP;
     tune->lpf_cap = cap;
     tune->pll_words[0] = 0x0700u | (divider & 0xffu);
@@ -194,6 +210,34 @@ static uint32_t dispatch(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2)
         }
         return st;
     }
+#if defined(S2_BOARD_N3)
+    case S2_AMT_LITE_N3_DC_DIAG: {
+        static uint32_t diag[S2_N3_DC_DIAG_WORDS];
+        if (a0 == 1u) {
+            if (a1 >= S2_N3_DC_DIAG_WORDS) return S2_AMT_LITE_BAD_ARGUMENT;
+            mailbox.reserved_ext = diag[a1];
+            return S2_AMT_LITE_OK;
+        }
+        if (mailbox.state != S2_AMT_LITE_RUNNING) return S2_AMT_LITE_NOT_PREPARED;
+        return s2_amt_lite_n3_dc_diag(mailbox.tune.ant_mask, mailbox.tune.gain_db, diag);
+    }
+    case S2_AMT_LITE_N3_RF_PINS:
+        g_rf_pins_off = a0 ? 1u : 0u;
+        rf_pins_apply();
+        mailbox.reserved_ext = g_rf_pins_old[0];
+        return S2_AMT_LITE_OK;
+    case S2_AMT_LITE_N3_ADC:        /* taken at the next START */
+        g_adc_dji = a0 ? 1u : 0u;
+        return S2_AMT_LITE_OK;
+    case S2_AMT_LITE_N3_LNA:
+        if (a0 > 3u) return S2_AMT_LITE_BAD_ARGUMENT;
+        if (a0 < 3u) {                  /* taken at the next START */
+            if (mailbox.state == S2_AMT_LITE_RUNNING) return S2_AMT_LITE_NOT_PREPARED;
+            s2_amt_lite_n3_lna_set(a0, a1);
+        }
+        mailbox.reserved_ext = s2_amt_lite_n3_lna_state();
+        return S2_AMT_LITE_OK;
+#endif
     case S2_AMT_LITE_CONFIGURE:
         if (mailbox.state == S2_AMT_LITE_RUNNING) {
             s2_amt_lite_rxdfe_stop();

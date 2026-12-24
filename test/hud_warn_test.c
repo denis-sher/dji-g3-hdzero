@@ -15,14 +15,29 @@ int main(void) {
     warn_t s = { 0 };
     warn_in_t in = FINE;
     CHECK(run(&s, &in, 100) == 0);
-    /* weak: after 0.6 s, not for a short dip; gone 1 s after it is good again, not in between; a lost signal is not weak */
+    /* weak: after 1 s, not for a short dip; gone 2 s after it is good again, not in between; a lost signal is not weak */
     in.evm10 = -140;
-    CHECK(run(&s, &in, 2) == 0);
+    CHECK(run(&s, &in, WARN_ROUNDS_WEAK - 1) == 0);
     in.evm10 = -205; CHECK(run(&s, &in, 1) == 0);
-    in.evm10 = -140; CHECK(run(&s, &in, 2) == 0 && run(&s, &in, 1) == WARN_SIGNAL);
+    in.evm10 = -140; CHECK(run(&s, &in, WARN_ROUNDS_WEAK - 1) == 0 && run(&s, &in, 1) == WARN_SIGNAL);
     in.evm10 = -155; CHECK(run(&s, &in, 50) == WARN_SIGNAL);
-    in.evm10 = -165; CHECK(run(&s, &in, 4) == WARN_SIGNAL && run(&s, &in, 1) == 0);
-    in.evm10 = -140; CHECK(run(&s, &in, 3) == WARN_SIGNAL);
+    in.evm10 = -165; CHECK(run(&s, &in, WARN_ROUNDS_OK - 1) == WARN_SIGNAL && run(&s, &in, 1) == 0);
+    in.evm10 = -140; CHECK(run(&s, &in, WARN_ROUNDS_WEAK + 1) == WARN_SIGNAL);
+    CHECK(WARN_ROUNDS_WEAK * 200 >= 1000 && WARN_ROUNDS_OK * 200 >= 2000);
+    /* an EVM about the line (the bench, 2 times a second over and under it): WEAK SIGNAL once, not blinking */
+    {
+        warn_t b = { 0 };
+        warn_in_t e = FINE;
+        int changes = 0;
+        unsigned was = 0;
+        for (int i = 0; i < 300; i++) {
+            e.evm10 = i < 20 ? -205 : (i / 2) % 2 ? -140 : -158;    /* bad 0.4 s, between 0.4 s: never good long enough */
+            const unsigned w = warn_step(&b, &e);
+            changes += w != was;
+            was = w;
+        }
+        CHECK(changes <= 1);
+    }
     in.locked = 0; CHECK(run(&s, &in, 1) == 0);
     in.locked = 1; in.evm10 = 0; CHECK(run(&s, &in, 100) == 0);         /* locked, no picture yet */
     /* off is off */
@@ -48,6 +63,14 @@ int main(void) {
     in.rec = 1; CHECK(run(&s, &in, 1) == WARN_NEARLY_FULL);
     in.card_mb = -2; CHECK(run(&s, &in, 1) == 0);
     in.rec = 0; in.armed = -1; in.card_mb = -1; CHECK(run(&s, &in, 100) == 0);
+    /* a lossless recording asked for that found no card: NO SD CARD at once, with every setting, beside the others */
+    in = FINE; in.ll_no_card = 1; CHECK(run(&s, &in, 1) == WARN_NO_CARD);
+    in.level = WARNINGS_SIGNAL; CHECK(run(&s, &in, 1) == WARN_NO_CARD);
+    in.level = WARNINGS_OFF; CHECK(run(&s, &in, 1) == WARN_NO_CARD);
+    in.held = 1; CHECK(run(&s, &in, 1) == (WARN_NO_CARD | WARN_HELD));
+    in = FINE; in.ll_no_card = 1; in.rec = 0; in.card_mb = -1; in.armed = 1; in.rec_switch = 1;
+    CHECK(run(&s, &in, 100) == WARN_NO_CARD);                         /* once, not twice */
+    in.ll_no_card = 0; in.card_mb = 60000; in.rec = -1; CHECK(run(&s, &in, 1) == 0);
 
     /* armed, out of the OSD */
     static ofdm_osd_t o;
@@ -122,8 +145,103 @@ int main(void) {
     in = FINE; in.level = WARNINGS_SIGNAL; in.lost = 1;
     CHECK(run(&s, &in, 1) == WARN_LOST);
     in.evm10 = -140; CHECK(run(&s, &in, 10) == WARN_LOST);
-    in.lost = 0; CHECK(run(&s, &in, 1) == WARN_SIGNAL);
+    in.lost = 0; CHECK(run(&s, &in, WARN_ROUNDS_BACK) == WARN_LOST && run(&s, &in, 1) == WARN_SIGNAL);     /* 1 s after the picture */
     in.level = WARNINGS_OFF; in.lost = 1; CHECK(run(&s, &in, 1) == 0);
+    /* the last picture held (hold.h): SIGNAL LOST with its seconds, also with the warnings off; the rest as before */
+    in.held = 1; CHECK(run(&s, &in, 1) == WARN_HELD);
+    in.level = WARNINGS_SIGNAL; in.batt_pct = 5; CHECK(run(&s, &in, 1) == (WARN_HELD | WARN_BATTERY));
+    in.held = 0; CHECK(run(&s, &in, 1) == (WARN_LOST | WARN_BATTERY));
+    in.lost = 0; in.batt_pct = 80; in.evm10 = -205; CHECK(run(&s, &in, 10) == 0);
+    /* SIGNAL LOST stays: a stray picture now and then (the bench without a quad: lost 0.3 s, a picture, lost again) does not
+     * make it blink; it comes at once, every time, and goes 1 s after the picture came back */
+    {
+        warn_t b = { 0 };
+        warn_in_t e = FINE;
+        e.level = WARNINGS_SIGNAL;
+        CHECK(warn_step(&b, &e) == 0);
+        e.lost = 1; CHECK(warn_step(&b, &e) == WARN_LOST);                         /* at once */
+        int changes = 0;
+        unsigned was = WARN_LOST;
+        for (int i = 0; i < 300; i++) {
+            e.lost = i % 3 != 0;                                                    /* a picture every 0.6 s */
+            const unsigned w = warn_step(&b, &e);
+            changes += w != was;
+            was = w;
+        }
+        CHECK(changes == 0 && was == WARN_LOST);
+        e.lost = 0; CHECK(run(&b, &e, WARN_ROUNDS_BACK) == WARN_LOST && run(&b, &e, 1) == 0);
+        e.lost = 1; CHECK(warn_step(&b, &e) == WARN_LOST);                         /* again at once */
+        /* held: the same, and with the warnings off too */
+        e.lost = 0; e.held = 1; e.level = WARNINGS_OFF; CHECK(warn_step(&b, &e) == WARN_HELD);
+        e.held = 0; CHECK(run(&b, &e, WARN_ROUNDS_BACK) == WARN_HELD && run(&b, &e, 1) == 0);
+        /* the warnings off while SIGNAL LOST (not held) stays: it goes */
+        e.level = WARNINGS_SIGNAL; e.lost = 1; CHECK(warn_step(&b, &e) == WARN_LOST);
+        e.lost = 0; e.level = WARNINGS_OFF; CHECK(warn_step(&b, &e) == 0);
+    }
+    /* the goggles' battery: on at 15 %, off at 17 %, not blinking at 15/16 */
+    {
+        warn_t b = { 0 };
+        warn_in_t e = FINE;
+        e.batt_pct = 16; CHECK(warn_step(&b, &e) == 0);
+        e.batt_pct = 15; CHECK(warn_step(&b, &e) == WARN_BATTERY);
+        e.batt_pct = 16; CHECK(warn_step(&b, &e) == WARN_BATTERY);
+        e.batt_pct = 17; CHECK(warn_step(&b, &e) == WARN_BATTERY);
+        e.batt_pct = 18; CHECK(warn_step(&b, &e) == 0);
+        e.batt_pct = 10; CHECK(warn_step(&b, &e) == WARN_BATTERY);
+        e.batt_charging = 1; CHECK(warn_step(&b, &e) == 0);
+        e.batt_charging = 0; e.batt_pct = -1; CHECK(warn_step(&b, &e) == 0);
+    }
+    /* the overlay keeps its frame: the strip with and without pills, NO SIG or four antennas, any level, at every place
+     * where it can (top and bottom, centre): one frame, the card inside it, the strip as it was */
+    {
+        static g3h_cache_t cc;
+        g3h_params_t q = { .side = G3H_SIDE_CENTER, .shown = 15, .used = 1, .quality = 3, .cvbs_ok = 1, .channel = "R1", .tag = "720P", .batt_pct = 80 };
+        for (q.vpos = 0; q.vpos < 3; q.vpos++) for (q.size = 0; q.size < 4; q.size++) {
+            int frame[4] = { 0 }, have = 0, rebuilt = 0, sw = -1;
+            const unsigned WS[] = { 0, WARN_LOST, WARN_SIGNAL, WARN_HELD | WARN_BATTERY, WARN_NO_REC | WARN_DJI_STOPPED | WARN_BATTERY };
+            for (int db = -130; db <= -20; db += 7) for (q.cvbs_ok = 0; q.cvbs_ok < 2; q.cvbs_ok++) for (size_t i = 0; i < sizeof WS / sizeof WS[0]; i++) {
+                q.sig_db = db;
+                g3h_update_cache(&cc, &q);
+                if (q.cvbs_ok && sw < 0) sw = cc.main_w;
+                if (q.cvbs_ok) CHECK(cc.main_w == sw);                  /* -99 dB or -100 dB: as wide */
+                const hud_card_t k = warn_card_draw_held(&cc, WS[i], NULL, NULL, 3);
+                int f[4];
+                const int keep = hud_card_frame(&k, have, frame[0], frame[1], frame[2], frame[3], f);
+                rebuilt += !keep;
+                CHECK(k.valid && k.rw > 0 && k.x >= f[0] && k.y >= f[1] && k.x + k.w <= f[0] + f[2] && k.y + k.h <= f[1] + f[3]);
+                memcpy(frame, f, sizeof f);
+                have = 1;
+            }
+            CHECK(rebuilt == 1);
+        }
+        /* a card without a frame: its own; one that fits into the frame now keeps it, a larger one does not */
+        hud_card_t k = { .x = 100, .y = 100, .w = 50, .h = 20, .valid = 1 };
+        int f[4];
+        CHECK(!hud_card_frame(&k, 0, 0, 0, 0, 0, f) && f[0] == 100 && f[1] == 100 && f[2] == 50 && f[3] == 20);
+        CHECK(hud_card_frame(&k, 1, 90, 90, 100, 100, f) && f[0] == 90 && f[2] == 100);
+        CHECK(!hud_card_frame(&k, 1, 110, 90, 100, 100, f) && f[0] == 100);
+        /* with a frame: the frame, also when another one would hold the card */
+        k.rx = 8; k.ry = 18; k.rw = 1904; k.rh = 156;
+        CHECK(!hud_card_frame(&k, 1, 90, 90, 100, 100, f) && f[0] == 8 && f[1] == 18 && f[2] == 1904 && f[3] == 156);
+        CHECK(hud_card_frame(&k, 1, 8, 18, 1904, 156, f));
+    }
+    {
+        char t[32];
+        warn_held_text(t, sizeof t, 4); CHECK(!strcmp(t, "SIGNAL LOST \xc2\xb7 4 S"));
+        warn_held_text(t, sizeof t, 12345); CHECK(!strcmp(t, "SIGNAL LOST \xc2\xb7 999 S"));
+        /* its pill, a new card when the seconds change, the same while they do not */
+        p.side = 3; g3h_update_cache(&c, &p);
+        k1 = warn_card_draw_held(&c, WARN_HELD, NULL, "REC LL 9M LEFT", 3);
+        const int w3 = k1.w;
+        CHECK(k1.valid && k1.px != c.main_px && k1.x >= 0 && k1.x + k1.w <= 1920);
+        k2 = warn_card_draw_held(&c, WARN_HELD, NULL, "REC LL 9M LEFT", 3);
+        CHECK(k2.px == k1.px && k2.w == w3);
+        k2 = warn_card_draw_held(&c, WARN_HELD, NULL, "REC LL 9M LEFT", 12);
+        CHECK(k2.valid && k2.w >= w3);
+        k2 = warn_card_draw_held(&c, WARN_LOST, NULL, "REC LL 9M LEFT", 12);       /* not held: the seconds say nothing */
+        k1 = warn_card_draw_held(&c, WARN_LOST, NULL, "REC LL 9M LEFT", 13);
+        CHECK(k1.px == k2.px && k1.w == k2.w);
+    }
 
     /* DJI REC STOPPED: DJI's ran for this recording and went idle by itself; not before it ran, not once it is not wanted */
     memset(&s, 0, sizeof s);
@@ -143,13 +261,6 @@ int main(void) {
     CHECK(rec_kind(REC_RUNS, 0) == REC_KIND_DJI && rec_kind(REC_RUNS, 1) == (REC_KIND_DJI | REC_KIND_LL));
     CHECK(rec_kind(REC_CELLS, 1) == REC_KIND_LL && rec_kind(REC_OFF, 1) == 0 && rec_kind(REC_WAITS, 1) == 0 && rec_kind(REC_CELLS, 0) == 0);
     CHECK(rec_mode_dji(0) && rec_mode_dji(1) && !rec_mode_dji(2));
-    CHECK(rec_minutes_left(62000, REC_KIND_LL) == 100 && rec_minutes_left(62000, REC_KIND_DJI) == 206);
-    CHECK(rec_minutes_left(92000, REC_KIND_DJI | REC_KIND_LL) == 100 && rec_minutes_left(-1, REC_KIND_LL) == -1 && rec_minutes_left(5000, 0) == -1);
-    char lb[48];
-    rec_label(lb, sizeof lb, REC_KIND_DJI | REC_KIND_LL, 103040); CHECK(!strcmp(lb, "REC DJI+LL 1H 52M LEFT"));
-    rec_label(lb, sizeof lb, REC_KIND_LL, 5000); CHECK(!strcmp(lb, "REC LL 8M LEFT"));
-    rec_label(lb, sizeof lb, REC_KIND_DJI, -2); CHECK(!strcmp(lb, "REC DJI"));
-    rec_label(lb, sizeof lb, 0, 5000); CHECK(!lb[0]);
 
     /* the signal in a word, as the status page's bars */
     CHECK(!strcmp(hud_signal_word(-40), "strong") && !strcmp(hud_signal_word(-50), "strong") && !strcmp(hud_signal_word(-60), "ok"));
